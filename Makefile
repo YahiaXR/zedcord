@@ -167,7 +167,7 @@ APP_HDRS = \
 	src/ui_picker.h \
 	src/ui_profile_card.h
 
-src/wp81_fa_atlas_data.h: tools/bake_fa_icons.py
+src/wp81_fa_atlas_data.h: | tools/bake_fa_icons.py
 	python3 tools/bake_fa_icons.py --out $@
 
 $(SHIM_OBJ): src/rlottie_shim.cpp src/rlottie_shim.h
