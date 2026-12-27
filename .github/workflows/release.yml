@@ -51,7 +51,7 @@ env:
 
 jobs:
   build-linux-x86_64:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -83,7 +83,7 @@ jobs:
           path: dist/zedcord-${{ steps.meta.outputs.version }}-linux-x86_64.tar.gz
 
   build-linux-aarch64:
-    runs-on: ubuntu-22.04-arm
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
 
@@ -115,7 +115,7 @@ jobs:
           path: dist/zedcord-${{ steps.meta.outputs.version }}-linux-aarch64.tar.gz
 
   build-ztos-aarch64:
-    runs-on: ubuntu-22.04-arm
+    runs-on: ubuntu-24.04-arm
     container:
       image: menci/archlinuxarm:base-devel
     steps:
@@ -127,14 +127,14 @@ jobs:
 
       - name: Install Arch Linux ARM build dependencies
         run: |
-          pacman -Syu --needed --noconfirm \
+          pacman --disable-sandbox -Syu --needed --noconfirm \
             pkgconf wayland wayland-protocols libxkbcommon libglvnd mesa \
             cairo pango freetype2 harfbuzz fontconfig libpng libjpeg-turbo \
             curl json-c sqlite openssl zlib qrencode dbus libwebp pipewire \
             opus libogg ffmpeg python tar gzip
 
       - name: Build native ztOS aarch64 binary
-        run: make ARCH=aarch64 CC=cc CXX=c++ SYSROOT=/
+        run: make ARCH=aarch64
 
       - name: Package lean ztOS aarch64 tarball
         run: |
@@ -180,5 +180,4 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.version }}
           files: dist/*
-          body: ""
           generate_release_notes: false
