@@ -66,7 +66,7 @@ Built directly on Wayland and OpenGL ES 2.0 with batched rendering and elegant a
 ### One-Command Install (Any Linux & ztOS)
 
 ```sh
-curl -fsSL [https://raw.githubusercontent.com/YahiaXR/ZEDCORD/main/install.sh](https://raw.githubusercontent.com/YahiaXR/ZEDCORD/main/install.sh) | sh
+curl -fsSL https://raw.githubusercontent.com/YahiaXR/ZEDCORD/main/install.sh | sh
 ```
 
 The installer automatically detects your architecture (`x86_64` or `aarch64`) and operating system:
