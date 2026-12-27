@@ -31,11 +31,31 @@ static bool g_tx_chat_all = false;
 static char g_tx_chat_ch[32];
 
 static sqlite3_stmt *g_st_upsert_guild = NULL;
+static sqlite3_stmt *g_st_get_guild = NULL;
+static sqlite3_stmt *g_st_upsert_guild_order = NULL;
+static sqlite3_stmt *g_st_set_guild_sort = NULL;
+static sqlite3_stmt *g_st_upsert_guild_role = NULL;
+static sqlite3_stmt *g_st_del_guild_role = NULL;
+static sqlite3_stmt *g_st_clear_guild_roles = NULL;
+static sqlite3_stmt *g_st_get_guild_roles = NULL;
+static sqlite3_stmt *g_st_set_self_role = NULL;
+static sqlite3_stmt *g_st_clear_self_roles = NULL;
+static sqlite3_stmt *g_st_get_self_roles = NULL;
 static sqlite3_stmt *g_st_upsert_channel = NULL;
+static sqlite3_stmt *g_st_del_channel = NULL;
+static sqlite3_stmt *g_st_set_chan_ow = NULL;
+static sqlite3_stmt *g_st_get_chan_ow = NULL;
 static sqlite3_stmt *g_st_upsert_user = NULL;
 static sqlite3_stmt *g_st_upsert_message = NULL;
 static sqlite3_stmt *g_st_update_msg = NULL;
+static sqlite3_stmt *g_st_update_msg_call = NULL;
+static sqlite3_stmt *g_st_merge_msg_embeds = NULL;
 static sqlite3_stmt *g_st_delete_msg = NULL;
+static sqlite3_stmt *g_st_upd_chan_preview = NULL;
+static sqlite3_stmt *g_st_recomp_msg_sel = NULL;
+static sqlite3_stmt *g_st_recomp_chan_upd = NULL;
+static sqlite3_stmt *g_st_find_user_dm = NULL;
+static sqlite3_stmt *g_st_get_gchan_name = NULL;
 static sqlite3_stmt *g_st_get_user = NULL;
 static sqlite3_stmt *g_st_get_dms = NULL;
 static sqlite3_stmt *g_st_get_guilds = NULL;
@@ -43,6 +63,8 @@ static sqlite3_stmt *g_st_get_gchans = NULL;
 static sqlite3_stmt *g_st_get_friends = NULL;
 static sqlite3_stmt *g_st_get_msgs = NULL;
 static sqlite3_stmt *g_st_get_msgs_before = NULL;
+static sqlite3_stmt *g_st_get_msgs_after = NULL;
+static sqlite3_stmt *g_st_count_older = NULL;
 static sqlite3_stmt *g_st_touch_inc = NULL;
 static sqlite3_stmt *g_st_touch_noinc = NULL;
 static sqlite3_stmt *g_st_clear_unread = NULL;
@@ -52,6 +74,9 @@ static sqlite3_stmt *g_st_recent_emoji = NULL;
 static sqlite3_stmt *g_st_get_reacts = NULL;
 static sqlite3_stmt *g_st_set_reacts = NULL;
 static sqlite3_stmt *g_st_mentions_unread = NULL;
+
+static uint64_t g_last_ckpt_ms = 0;
+static uint32_t g_writes_since_ckpt = 0;
 
 static sqlite3_stmt *prep_cached_locked(sqlite3_stmt **slot, const char *sql) {
 	if (!g_db) return NULL;
@@ -69,11 +94,17 @@ static sqlite3_stmt *prep_cached_locked(sqlite3_stmt **slot, const char *sql) {
 
 static void finalize_all_stmts_locked(void) {
 	sqlite3_stmt **all[] = {
-		&g_st_upsert_guild, &g_st_upsert_channel, &g_st_upsert_user,
-		&g_st_upsert_message, &g_st_update_msg, &g_st_delete_msg,
+		&g_st_upsert_guild, &g_st_get_guild, &g_st_upsert_guild_order, &g_st_set_guild_sort,
+		&g_st_upsert_guild_role, &g_st_del_guild_role, &g_st_clear_guild_roles, &g_st_get_guild_roles,
+		&g_st_set_self_role, &g_st_clear_self_roles, &g_st_get_self_roles,
+		&g_st_upsert_channel, &g_st_set_chan_ow, &g_st_get_chan_ow, &g_st_del_channel, &g_st_upsert_user,
+		&g_st_upsert_message, &g_st_update_msg, &g_st_update_msg_call, &g_st_merge_msg_embeds,
+		&g_st_delete_msg, &g_st_upd_chan_preview, &g_st_recomp_msg_sel,
+		&g_st_recomp_chan_upd, &g_st_find_user_dm, &g_st_get_gchan_name,
 		&g_st_get_user, &g_st_get_dms, &g_st_get_guilds,
 		&g_st_get_gchans, &g_st_get_friends, &g_st_get_msgs,
-		&g_st_get_msgs_before, &g_st_touch_inc, &g_st_touch_noinc,
+		&g_st_get_msgs_before, &g_st_get_msgs_after, &g_st_count_older,
+		&g_st_touch_inc, &g_st_touch_noinc,
 		&g_st_clear_unread, &g_st_upsert_emoji, &g_st_upsert_sticker,
 		&g_st_recent_emoji, &g_st_get_reacts, &g_st_set_reacts,
 		&g_st_mentions_unread
@@ -304,20 +335,29 @@ int store_init(int wake_fd) {
 	g_wake_fd = wake_fd;
 	char path[544];
 	platform_db_path(path, sizeof(path));
-	if (sqlite3_open(path, &g_db) != SQLITE_OK) {
+	if (sqlite3_open_v2(path, &g_db,
+			    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+			    NULL) != SQLITE_OK) {
+		if (g_db) { sqlite3_close(g_db); g_db = NULL; }
 		pthread_mutex_unlock(&g_db_lock);
 		return -1;
 	}
+	sqlite3_busy_timeout(g_db, 5000);
 	const char *schema =
 		"PRAGMA journal_mode=WAL;"
 		"PRAGMA synchronous=NORMAL;"
 		"PRAGMA foreign_keys=OFF;"
-		"PRAGMA temp_store=MEMORY;"
-		"PRAGMA cache_size=-1024;"
-		"PRAGMA busy_timeout=2000;"
+		"PRAGMA temp_store=FILE;"
+		"PRAGMA cache_size=-2048;"
+		"PRAGMA mmap_size=0;"
+		"PRAGMA busy_timeout=5000;"
 		"PRAGMA wal_autocheckpoint=1000;"
 		"CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);"
 		"CREATE TABLE IF NOT EXISTS guilds (id TEXT PRIMARY KEY, name TEXT, icon TEXT, position INT);"
+		"CREATE TABLE IF NOT EXISTS guild_roles ("
+		"  guild_id TEXT, role_id TEXT, permissions TEXT, position INT, PRIMARY KEY(guild_id, role_id));"
+		"CREATE TABLE IF NOT EXISTS self_guild_roles ("
+		"  guild_id TEXT, role_id TEXT, PRIMARY KEY(guild_id, role_id));"
 		"CREATE TABLE IF NOT EXISTS channels ("
 		"  id TEXT PRIMARY KEY, guild_id TEXT, type INT, name TEXT, topic TEXT,"
 		"  position INT, last_message_id TEXT, recipient_id TEXT,"
@@ -346,14 +386,29 @@ int store_init(int wake_fd) {
 	char *err = NULL;
 	sqlite3_exec(g_db, schema, NULL, NULL, &err);
 	if (err) sqlite3_free(err);
-	const char *alters[5] = {
+	const char *alters[] = {
 		"ALTER TABLE messages ADD COLUMN flags INT DEFAULT 0;",
 		"ALTER TABLE messages ADD COLUMN attachments_json TEXT DEFAULT '';",
 		"ALTER TABLE messages ADD COLUMN stickers_json TEXT DEFAULT '';",
 		"ALTER TABLE messages ADD COLUMN reactions_json TEXT DEFAULT '';",
 		"ALTER TABLE channels ADD COLUMN parent_id TEXT DEFAULT '';",
+		"ALTER TABLE guilds ADD COLUMN joined_at_ms INTEGER DEFAULT 0;",
+		"ALTER TABLE guilds ADD COLUMN sort_order INTEGER DEFAULT -1;",
+		"ALTER TABLE messages ADD COLUMN is_forwarded INTEGER DEFAULT 0;",
+		"ALTER TABLE messages ADD COLUMN forward_ts TEXT DEFAULT '';",
+		"ALTER TABLE messages ADD COLUMN embeds_json TEXT DEFAULT '';",
+		"ALTER TABLE channels ADD COLUMN last_msg_preview TEXT DEFAULT '';",
+		"ALTER TABLE channels ADD COLUMN last_msg_author_id TEXT DEFAULT '';",
+		"ALTER TABLE channels ADD COLUMN last_msg_ts INTEGER DEFAULT 0;",
+		"ALTER TABLE users ADD COLUMN custom_status TEXT DEFAULT '';",
+		"ALTER TABLE guilds ADD COLUMN owner_id TEXT DEFAULT '';",
+		"ALTER TABLE channels ADD COLUMN flags INT DEFAULT 0;",
+		"ALTER TABLE channels ADD COLUMN perm_overwrites_json TEXT DEFAULT '';",
+		"ALTER TABLE messages ADD COLUMN msg_type INTEGER DEFAULT 0;",
+		"ALTER TABLE messages ADD COLUMN call_ended_ts TEXT DEFAULT '';",
+		"ALTER TABLE messages ADD COLUMN call_participants TEXT DEFAULT '';",
 	};
-	for (int i = 0; i < 5; i++) {
+	for (size_t i = 0; i < sizeof(alters) / sizeof(alters[0]); i++) {
 		char *ae = NULL;
 		sqlite3_exec(g_db, alters[i], NULL, NULL, &ae);
 		if (ae) sqlite3_free(ae);
@@ -407,13 +462,22 @@ void store_upsert_guild(const struct ztd_guild *g) {
 	if (!g || !g->id[0]) return;
 	bool notify = false;
 	pthread_mutex_lock(&g_db_lock);
-	sqlite3_stmt *st = prep_cached_locked(&g_st_upsert_guild,
-		"INSERT OR REPLACE INTO guilds(id,name,icon,position) VALUES(?,?,?,?)");
+	static const char *sql =
+		"INSERT INTO guilds(id,name,icon,owner_id,position,joined_at_ms,sort_order) VALUES(?,?,?,?,?,?,?) "
+		"ON CONFLICT(id) DO UPDATE SET name=excluded.name, icon=excluded.icon, "
+		"owner_id=CASE WHEN excluded.owner_id!='' THEN excluded.owner_id ELSE guilds.owner_id END, "
+		"position=excluded.position, "
+		"joined_at_ms=CASE WHEN excluded.joined_at_ms>0 THEN excluded.joined_at_ms ELSE guilds.joined_at_ms END, "
+		"sort_order=CASE WHEN excluded.sort_order>=0 THEN excluded.sort_order ELSE guilds.sort_order END";
+	sqlite3_stmt *st = prep_cached_locked(&g_st_upsert_guild, sql);
 	if (st) {
 		sqlite3_bind_text(st, 1, g->id, -1, SQLITE_TRANSIENT);
 		sqlite3_bind_text(st, 2, g->name, -1, SQLITE_TRANSIENT);
 		sqlite3_bind_text(st, 3, g->icon, -1, SQLITE_TRANSIENT);
-		sqlite3_bind_int(st, 4, g->position);
+		sqlite3_bind_text(st, 4, g->owner_id, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int(st, 5, g->position);
+		sqlite3_bind_int64(st, 6, g->joined_at_ms);
+		sqlite3_bind_int(st, 7, g->sort_order);
 		sqlite3_step(st);
 		sqlite3_reset(st);
 		atomic_fetch_add_explicit(&g_rev, 1, memory_order_release);
@@ -424,21 +488,241 @@ void store_upsert_guild(const struct ztd_guild *g) {
 	if (notify) async_snap_notify_lists_dirty();
 }
 
+bool store_get_guild(const char *guild_id, struct ztd_guild *out) {
+	if (!guild_id || !guild_id[0] || !out) return false;
+	bool ok = false;
+	pthread_mutex_lock(&g_db_lock);
+	static const char *sql =
+		"SELECT id,name,icon,owner_id,position,joined_at_ms,sort_order FROM guilds WHERE id=?";
+	sqlite3_stmt *st = prep_cached_locked(&g_st_get_guild, sql);
+	if (st) {
+		sqlite3_bind_text(st, 1, guild_id, -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(st) == SQLITE_ROW) {
+			memset(out, 0, sizeof(*out));
+			copy_col(st, 0, out->id, sizeof(out->id));
+			copy_col(st, 1, out->name, sizeof(out->name));
+			copy_col(st, 2, out->icon, sizeof(out->icon));
+			copy_col(st, 3, out->owner_id, sizeof(out->owner_id));
+			out->position = sqlite3_column_int(st, 4);
+			out->joined_at_ms = sqlite3_column_int64(st, 5);
+			out->sort_order = sqlite3_column_int(st, 6);
+			ok = true;
+		}
+		sqlite3_reset(st);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	return ok;
+}
+
+void store_upsert_guild_role(const char *guild_id, const struct ztd_guild_role *role) {
+	if (!guild_id || !guild_id[0] || !role || !role->id[0]) return;
+	bool notify = false;
+	char pbuf[32];
+	snprintf(pbuf, sizeof(pbuf), "%llu", (unsigned long long)role->permissions);
+	pthread_mutex_lock(&g_db_lock);
+	static const char *sql =
+		"INSERT OR REPLACE INTO guild_roles(guild_id,role_id,permissions,position) VALUES(?,?,?,?)";
+	sqlite3_stmt *st = prep_cached_locked(&g_st_upsert_guild_role, sql);
+	if (st) {
+		sqlite3_bind_text(st, 1, guild_id, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 2, role->id, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 3, pbuf, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int(st, 4, role->position);
+		sqlite3_step(st);
+		sqlite3_reset(st);
+		atomic_fetch_add_explicit(&g_rev, 1, memory_order_release);
+		atomic_fetch_add_explicit(&g_list_rev, 1, memory_order_release);
+		mark_lists_dirty_locked(&notify);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	if (notify) async_snap_notify_lists_dirty();
+}
+
+void store_delete_guild_role(const char *guild_id, const char *role_id) {
+	if (!guild_id || !guild_id[0] || !role_id || !role_id[0]) return;
+	bool notify = false;
+	pthread_mutex_lock(&g_db_lock);
+	static const char *sql = "DELETE FROM guild_roles WHERE guild_id=? AND role_id=?";
+	sqlite3_stmt *st = prep_cached_locked(&g_st_del_guild_role, sql);
+	if (st) {
+		sqlite3_bind_text(st, 1, guild_id, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 2, role_id, -1, SQLITE_TRANSIENT);
+		sqlite3_step(st);
+		sqlite3_reset(st);
+		atomic_fetch_add_explicit(&g_rev, 1, memory_order_release);
+		atomic_fetch_add_explicit(&g_list_rev, 1, memory_order_release);
+		mark_lists_dirty_locked(&notify);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	if (notify) async_snap_notify_lists_dirty();
+}
+
+void store_clear_guild_roles(const char *guild_id) {
+	if (!guild_id || !guild_id[0]) return;
+	pthread_mutex_lock(&g_db_lock);
+	static const char *sql = "DELETE FROM guild_roles WHERE guild_id=?";
+	sqlite3_stmt *st = prep_cached_locked(&g_st_clear_guild_roles, sql);
+	if (st) {
+		sqlite3_bind_text(st, 1, guild_id, -1, SQLITE_TRANSIENT);
+		sqlite3_step(st);
+		sqlite3_reset(st);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+}
+
+int store_get_guild_roles(const char *guild_id, struct ztd_guild_role *out, int max) {
+	int n = 0;
+	if (!guild_id || !guild_id[0] || !out || max <= 0) return 0;
+	pthread_mutex_lock(&g_db_lock);
+	static const char *sql =
+		"SELECT role_id,permissions,position FROM guild_roles WHERE guild_id=? ORDER BY position DESC LIMIT ?";
+	sqlite3_stmt *st = prep_cached_locked(&g_st_get_guild_roles, sql);
+	if (st) {
+		sqlite3_bind_text(st, 1, guild_id, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int(st, 2, max);
+		while (sqlite3_step(st) == SQLITE_ROW && n < max) {
+			struct ztd_guild_role *r = &out[n++];
+			memset(r, 0, sizeof(*r));
+			copy_col(st, 0, r->id, sizeof(r->id));
+			char pbuf[32] = "";
+			copy_col(st, 1, pbuf, sizeof(pbuf));
+			r->permissions = pbuf[0] ? strtoull(pbuf, NULL, 10) : 0ULL;
+			r->position = sqlite3_column_int(st, 2);
+		}
+		sqlite3_reset(st);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	return n;
+}
+
+void store_set_self_guild_roles(const char *guild_id, const char *const *role_ids, int count) {
+	if (!guild_id || !guild_id[0]) return;
+	bool notify = false;
+	pthread_mutex_lock(&g_db_lock);
+	sqlite3_stmt *del = prep_cached_locked(&g_st_clear_self_roles,
+					       "DELETE FROM self_guild_roles WHERE guild_id=?");
+	if (del) {
+		sqlite3_bind_text(del, 1, guild_id, -1, SQLITE_TRANSIENT);
+		sqlite3_step(del);
+		sqlite3_reset(del);
+	}
+	if (role_ids && count > 0) {
+		sqlite3_stmt *ins = prep_cached_locked(&g_st_set_self_role,
+			"INSERT OR IGNORE INTO self_guild_roles(guild_id,role_id) VALUES(?,?)");
+		if (ins) {
+			for (int i = 0; i < count; i++) {
+				if (!role_ids[i] || !role_ids[i][0]) continue;
+				sqlite3_bind_text(ins, 1, guild_id, -1, SQLITE_TRANSIENT);
+				sqlite3_bind_text(ins, 2, role_ids[i], -1, SQLITE_TRANSIENT);
+				sqlite3_step(ins);
+				sqlite3_reset(ins);
+			}
+		}
+	}
+	atomic_fetch_add_explicit(&g_rev, 1, memory_order_release);
+	atomic_fetch_add_explicit(&g_list_rev, 1, memory_order_release);
+	mark_lists_dirty_locked(&notify);
+	pthread_mutex_unlock(&g_db_lock);
+	if (notify) async_snap_notify_lists_dirty();
+}
+
+int store_get_self_guild_roles(const char *guild_id, char out[][32], int max) {
+	int n = 0;
+	if (!guild_id || !guild_id[0] || !out || max <= 0) return 0;
+	pthread_mutex_lock(&g_db_lock);
+	static const char *sql =
+		"SELECT role_id FROM self_guild_roles WHERE guild_id=? LIMIT ?";
+	sqlite3_stmt *st = prep_cached_locked(&g_st_get_self_roles, sql);
+	if (st) {
+		sqlite3_bind_text(st, 1, guild_id, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int(st, 2, max);
+		while (sqlite3_step(st) == SQLITE_ROW && n < max) {
+			copy_col(st, 0, out[n], sizeof(out[n]));
+			if (out[n][0]) n++;
+		}
+		sqlite3_reset(st);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	return n;
+}
+
+void store_upsert_guild_order(const char *guild_id, int64_t joined_at_ms, int sort_order) {
+	if (!guild_id || !guild_id[0]) return;
+	if (joined_at_ms <= 0 && sort_order < 0) return;
+	bool notify = false;
+	pthread_mutex_lock(&g_db_lock);
+	static const char *sql =
+		"UPDATE guilds SET "
+		"joined_at_ms=CASE WHEN ?>0 THEN ? ELSE joined_at_ms END, "
+		"sort_order=CASE WHEN ?>=0 THEN ? ELSE sort_order END "
+		"WHERE id=?";
+	sqlite3_stmt *st = prep_cached_locked(&g_st_upsert_guild_order, sql);
+	if (st) {
+		sqlite3_bind_int64(st, 1, joined_at_ms);
+		sqlite3_bind_int64(st, 2, joined_at_ms);
+		sqlite3_bind_int(st, 3, sort_order);
+		sqlite3_bind_int(st, 4, sort_order);
+		sqlite3_bind_text(st, 5, guild_id, -1, SQLITE_TRANSIENT);
+		sqlite3_step(st);
+		sqlite3_reset(st);
+		if (sqlite3_changes(g_db) > 0) {
+			atomic_fetch_add_explicit(&g_rev, 1, memory_order_release);
+			atomic_fetch_add_explicit(&g_list_rev, 1, memory_order_release);
+			mark_lists_dirty_locked(&notify);
+		}
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	if (notify) async_snap_notify_lists_dirty();
+}
+
+void store_apply_guild_folders(const uint64_t *ordered_ids, int count) {
+	if (count < 0 || (count > 0 && !ordered_ids)) return;
+	bool notify = false;
+	store_begin_tx();
+	if (g_db) {
+		sqlite3_exec(g_db, "UPDATE guilds SET sort_order=-1", NULL, NULL, NULL);
+		if (count > 0) {
+			sqlite3_stmt *st = prep_cached_locked(&g_st_set_guild_sort,
+				"UPDATE guilds SET sort_order=? WHERE id=?");
+			if (st) {
+				char id_buf[32];
+				for (int i = 0; i < count; i++) {
+					snprintf(id_buf, sizeof(id_buf), "%llu", (unsigned long long)ordered_ids[i]);
+					sqlite3_bind_int(st, 1, i);
+					sqlite3_bind_text(st, 2, id_buf, -1, SQLITE_TRANSIENT);
+					sqlite3_step(st);
+					sqlite3_reset(st);
+					sqlite3_clear_bindings(st);
+				}
+			}
+		}
+		atomic_fetch_add_explicit(&g_rev, 1, memory_order_release);
+		atomic_fetch_add_explicit(&g_list_rev, 1, memory_order_release);
+		mark_lists_dirty_locked(&notify);
+	}
+	store_commit_tx();
+	if (notify) async_snap_notify_lists_dirty();
+}
+
 void store_upsert_channel(const struct ztd_channel *c) {
 	if (!c || !c->id[0]) return;
 	bool notify = false;
 	pthread_mutex_lock(&g_db_lock);
 	static const char *sql =
-		"INSERT INTO channels(id,guild_id,parent_id,type,name,topic,position,last_message_id,recipient_id,recipient_name,recipient_avatar,unread_count,updated_at) "
-		"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+		"INSERT INTO channels(id,guild_id,parent_id,type,name,topic,position,last_message_id,last_msg_preview,last_msg_author_id,last_msg_ts,recipient_id,recipient_name,recipient_avatar,unread_count,flags,updated_at) "
+		"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
 		"ON CONFLICT(id) DO UPDATE SET guild_id=excluded.guild_id, "
 		"parent_id=CASE WHEN excluded.parent_id!='' THEN excluded.parent_id ELSE channels.parent_id END, "
 		"type=excluded.type, name=excluded.name, "
 		"topic=excluded.topic, position=excluded.position, "
 		"last_message_id=CASE WHEN excluded.last_message_id!='' THEN excluded.last_message_id ELSE channels.last_message_id END, "
+		"last_msg_preview=CASE WHEN excluded.last_msg_preview!='' THEN excluded.last_msg_preview ELSE channels.last_msg_preview END, "
+		"last_msg_author_id=CASE WHEN excluded.last_msg_author_id!='' THEN excluded.last_msg_author_id ELSE channels.last_msg_author_id END, "
+		"last_msg_ts=CASE WHEN excluded.last_msg_ts>0 THEN excluded.last_msg_ts ELSE channels.last_msg_ts END, "
 		"recipient_id=CASE WHEN excluded.recipient_id!='' THEN excluded.recipient_id ELSE channels.recipient_id END, "
 		"recipient_name=CASE WHEN excluded.recipient_name!='' THEN excluded.recipient_name ELSE channels.recipient_name END, "
 		"recipient_avatar=CASE WHEN excluded.recipient_avatar!='' THEN excluded.recipient_avatar ELSE channels.recipient_avatar END, "
+		"flags=CASE WHEN excluded.flags!=0 THEN excluded.flags ELSE channels.flags END, "
 		"updated_at=CASE WHEN excluded.updated_at>channels.updated_at THEN excluded.updated_at ELSE channels.updated_at END";
 	sqlite3_stmt *st = prep_cached_locked(&g_st_upsert_channel, sql);
 	if (st) {
@@ -450,11 +734,98 @@ void store_upsert_channel(const struct ztd_channel *c) {
 		sqlite3_bind_text(st, 6, c->topic, -1, SQLITE_TRANSIENT);
 		sqlite3_bind_int(st, 7, c->position);
 		sqlite3_bind_text(st, 8, c->last_message_id, -1, SQLITE_TRANSIENT);
-		sqlite3_bind_text(st, 9, c->recipient_id, -1, SQLITE_TRANSIENT);
-		sqlite3_bind_text(st, 10, c->recipient_name, -1, SQLITE_TRANSIENT);
-		sqlite3_bind_text(st, 11, c->recipient_avatar, -1, SQLITE_TRANSIENT);
-		sqlite3_bind_int(st, 12, c->unread_count);
-		sqlite3_bind_int64(st, 13, c->updated_at ? c->updated_at : (int64_t)snowflake_to_u64(c->last_message_id));
+		sqlite3_bind_text(st, 9, c->last_msg_preview, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 10, c->last_msg_author_id, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int64(st, 11, c->last_msg_ts);
+		sqlite3_bind_text(st, 12, c->recipient_id, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 13, c->recipient_name, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 14, c->recipient_avatar, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int(st, 15, c->unread_count);
+		sqlite3_bind_int(st, 16, (int)c->flags);
+		sqlite3_bind_int64(st, 17, c->updated_at ? c->updated_at : (int64_t)snowflake_to_u64(c->last_message_id));
+		sqlite3_step(st);
+		sqlite3_reset(st);
+		atomic_fetch_add_explicit(&g_rev, 1, memory_order_release);
+		atomic_fetch_add_explicit(&g_list_rev, 1, memory_order_release);
+		mark_lists_dirty_locked(&notify);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	if (notify) async_snap_notify_lists_dirty();
+}
+
+void store_set_channel_overwrites(const char *channel_id, uint32_t flags, const char *ow_json) {
+	if (!channel_id || !channel_id[0]) return;
+	pthread_mutex_lock(&g_db_lock);
+	static const char *sql =
+		"UPDATE channels SET flags=?, perm_overwrites_json=? WHERE id=?";
+	sqlite3_stmt *st = prep_cached_locked(&g_st_set_chan_ow, sql);
+	if (st) {
+		sqlite3_bind_int(st, 1, (int)flags);
+		sqlite3_bind_text(st, 2, ow_json ? ow_json : "", -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 3, channel_id, -1, SQLITE_TRANSIENT);
+		sqlite3_step(st);
+		sqlite3_reset(st);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+}
+
+bool store_get_channel_overwrites(const char *channel_id, char *out, size_t cap) {
+	if (out && cap > 0) out[0] = '\0';
+	if (!channel_id || !channel_id[0] || !out || cap == 0) return false;
+	bool found = false;
+	pthread_mutex_lock(&g_db_lock);
+	static const char *sql =
+		"SELECT perm_overwrites_json FROM channels WHERE id=?";
+	sqlite3_stmt *st = prep_cached_locked(&g_st_get_chan_ow, sql);
+	if (st) {
+		sqlite3_bind_text(st, 1, channel_id, -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(st) == SQLITE_ROW) {
+			copy_col(st, 0, out, cap);
+			found = (out[0] != '\0');
+		}
+		sqlite3_reset(st);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	return found;
+}
+
+void store_trim_idle(void) {
+	pthread_mutex_lock(&g_db_lock);
+	if (g_db) {
+		sqlite3_wal_checkpoint_v2(g_db, NULL, SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);
+		sqlite3_db_release_memory(g_db);
+		g_writes_since_ckpt = 0;
+		g_last_ckpt_ms = platform_now_ms();
+	}
+	pthread_mutex_unlock(&g_db_lock);
+}
+
+void store_checkpoint_passive_if_due(void) {
+	pthread_mutex_lock(&g_db_lock);
+	if (!g_db || g_tx_depth > 0) {
+		pthread_mutex_unlock(&g_db_lock);
+		return;
+	}
+	uint64_t now = platform_now_ms();
+	if (g_last_ckpt_ms == 0) g_last_ckpt_ms = now;
+	bool due = (g_writes_since_ckpt >= 500u) ||
+	           (g_writes_since_ckpt > 0 && now >= g_last_ckpt_ms + 60000ULL);
+	if (due) {
+		sqlite3_wal_checkpoint_v2(g_db, NULL, SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);
+		g_writes_since_ckpt = 0;
+		g_last_ckpt_ms = now;
+	}
+	pthread_mutex_unlock(&g_db_lock);
+}
+
+void store_delete_channel(const char *channel_id) {
+	if (!channel_id || !channel_id[0]) return;
+	bool notify = false;
+	pthread_mutex_lock(&g_db_lock);
+	static const char *sql = "DELETE FROM channels WHERE id=?";
+	sqlite3_stmt *st = prep_cached_locked(&g_st_del_channel, sql);
+	if (st) {
+		sqlite3_bind_text(st, 1, channel_id, -1, SQLITE_TRANSIENT);
 		sqlite3_step(st);
 		sqlite3_reset(st);
 		atomic_fetch_add_explicit(&g_rev, 1, memory_order_release);
@@ -471,12 +842,13 @@ void store_upsert_user(const struct ztd_user *u) {
 	bool notify_lists = false;
 	pthread_mutex_lock(&g_db_lock);
 	static const char *sql =
-		"INSERT INTO users(id,username,global_name,avatar,status,is_friend) VALUES(?,?,?,?,?,?) "
+		"INSERT INTO users(id,username,global_name,avatar,status,custom_status,is_friend) VALUES(?,?,?,?,?,?,?) "
 		"ON CONFLICT(id) DO UPDATE SET "
 		"username=CASE WHEN excluded.username!='' THEN excluded.username ELSE users.username END, "
 		"global_name=CASE WHEN excluded.global_name!='' THEN excluded.global_name ELSE users.global_name END, "
 		"avatar=CASE WHEN excluded.avatar!='' THEN excluded.avatar ELSE users.avatar END, "
 		"status=CASE WHEN excluded.status!='' THEN excluded.status ELSE users.status END, "
+		"custom_status=CASE WHEN excluded.custom_status!='' THEN excluded.custom_status ELSE users.custom_status END, "
 		"is_friend=MAX(users.is_friend, excluded.is_friend)";
 	sqlite3_stmt *st = prep_cached_locked(&g_st_upsert_user, sql);
 	if (st) {
@@ -485,12 +857,13 @@ void store_upsert_user(const struct ztd_user *u) {
 		sqlite3_bind_text(st, 3, u->global_name, -1, SQLITE_TRANSIENT);
 		sqlite3_bind_text(st, 4, u->avatar, -1, SQLITE_TRANSIENT);
 		sqlite3_bind_text(st, 5, u->status, -1, SQLITE_TRANSIENT);
-		sqlite3_bind_int(st, 6, u->is_friend);
+		sqlite3_bind_text(st, 6, u->custom_status, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int(st, 7, u->is_friend);
 		sqlite3_step(st);
 		sqlite3_reset(st);
 		atomic_fetch_add_explicit(&g_pres_rev, 1, memory_order_release);
 		mark_pres_dirty_locked(&notify_pres);
-		if (u->is_friend || u->username[0] || u->global_name[0] || u->avatar[0]) {
+		if (u->is_friend || u->username[0] || u->global_name[0] || u->avatar[0] || u->custom_status[0]) {
 			atomic_fetch_add_explicit(&g_rev, 1, memory_order_release);
 			atomic_fetch_add_explicit(&g_list_rev, 1, memory_order_release);
 			mark_lists_dirty_locked(&notify_lists);
@@ -506,8 +879,8 @@ void store_upsert_message(const struct ztd_message *m) {
 	bool notify = false;
 	pthread_mutex_lock(&g_db_lock);
 	static const char *sql =
-		"INSERT OR REPLACE INTO messages(id,channel_id,author_id,author_name,author_avatar,content,timestamp,edited_at,reply_to_id,reply_author,reply_preview,snowflake,flags,attachments_json,stickers_json,reactions_json) "
-		"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+		"INSERT OR REPLACE INTO messages(id,channel_id,author_id,author_name,author_avatar,content,timestamp,edited_at,reply_to_id,reply_author,reply_preview,snowflake,flags,is_forwarded,forward_ts,attachments_json,stickers_json,reactions_json,embeds_json,msg_type,call_ended_ts,call_participants) "
+		"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
 	sqlite3_stmt *st = prep_cached_locked(&g_st_upsert_message, sql);
 	if (st) {
 		int64_t sf = (int64_t)(m->snowflake ? m->snowflake : snowflake_to_u64(m->id));
@@ -524,16 +897,24 @@ void store_upsert_message(const struct ztd_message *m) {
 		sqlite3_bind_text(st, 11, m->reply_preview, -1, SQLITE_TRANSIENT);
 		sqlite3_bind_int64(st, 12, sf);
 		sqlite3_bind_int(st, 13, m->flags);
-		sqlite3_bind_text(st, 14, m->attachments_json, -1, SQLITE_TRANSIENT);
-		sqlite3_bind_text(st, 15, m->stickers_json, -1, SQLITE_TRANSIENT);
-		sqlite3_bind_text(st, 16, m->reactions_json, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int(st, 14, m->is_forwarded);
+		sqlite3_bind_text(st, 15, m->forward_ts, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 16, m->attachments_json, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 17, m->stickers_json, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 18, m->reactions_json, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 19, m->embeds_json, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int(st, 20, (int)m->msg_type);
+		sqlite3_bind_text(st, 21, m->call_ended_ts, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 22, m->call_participants_json, -1, SQLITE_TRANSIENT);
 		sqlite3_step(st);
 		sqlite3_reset(st);
+		g_writes_since_ckpt++;
 		bump_chan_rev_locked(m->channel_id);
 		mark_chat_dirty_locked(m->channel_id, &notify);
 	}
 	pthread_mutex_unlock(&g_db_lock);
 	if (notify) async_snap_notify_chat_dirty(m->channel_id);
+	store_checkpoint_passive_if_due();
 }
 
 void store_update_message_content(const char *channel_id, const char *msg_id, const char *content, const char *edited_at) {
@@ -548,11 +929,246 @@ void store_update_message_content(const char *channel_id, const char *msg_id, co
 		sqlite3_bind_text(st, 3, msg_id, -1, SQLITE_TRANSIENT);
 		sqlite3_step(st);
 		sqlite3_reset(st);
+		g_writes_since_ckpt++;
 		bump_chan_rev_locked(channel_id);
 		mark_chat_dirty_locked(channel_id, &notify);
 	}
 	pthread_mutex_unlock(&g_db_lock);
 	if (notify) async_snap_notify_chat_dirty(channel_id);
+	store_checkpoint_passive_if_due();
+}
+
+void store_update_message_call(const char *channel_id, const char *msg_id, const char *call_ended_ts, const char *call_participants_json) {
+	if (!msg_id || !msg_id[0]) return;
+	bool has_end = (call_ended_ts && call_ended_ts[0]);
+	bool has_parts = (call_participants_json && call_participants_json[0]);
+	if (!has_end && !has_parts) return;
+	bool notify = false;
+	pthread_mutex_lock(&g_db_lock);
+	static const char *sql =
+		"UPDATE messages SET "
+		"call_ended_ts=CASE WHEN ?1!='' THEN ?1 ELSE call_ended_ts END, "
+		"call_participants=CASE WHEN ?2!='' THEN ?2 ELSE call_participants END "
+		"WHERE id=?3";
+	sqlite3_stmt *st = prep_cached_locked(&g_st_update_msg_call, sql);
+	if (st) {
+		sqlite3_bind_text(st, 1, has_end ? call_ended_ts : "", -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 2, has_parts ? call_participants_json : "", -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 3, msg_id, -1, SQLITE_TRANSIENT);
+		sqlite3_step(st);
+		sqlite3_reset(st);
+		if (sqlite3_changes(g_db) > 0) {
+			g_writes_since_ckpt++;
+			bump_chan_rev_locked(channel_id);
+			mark_chat_dirty_locked(channel_id, &notify);
+		}
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	if (notify) async_snap_notify_chat_dirty(channel_id);
+	store_checkpoint_passive_if_due();
+}
+
+void store_merge_message_embeds(const char *msg_id, const char *channel_id, const char *embeds_json, const char *content_opt, const char *edited_at_opt) {
+	if (!msg_id || !msg_id[0] || !channel_id || !channel_id[0]) return;
+	bool notify = false;
+	pthread_mutex_lock(&g_db_lock);
+	static const char *sql =
+		"UPDATE messages SET "
+		"embeds_json=COALESCE(?, embeds_json), "
+		"content=COALESCE(?, content), "
+		"edited_at=COALESCE(?, edited_at) "
+		"WHERE id=? AND channel_id=?";
+	sqlite3_stmt *st = prep_cached_locked(&g_st_merge_msg_embeds, sql);
+	if (st) {
+		if (embeds_json) sqlite3_bind_text(st, 1, embeds_json, -1, SQLITE_TRANSIENT);
+		else sqlite3_bind_null(st, 1);
+		if (content_opt) sqlite3_bind_text(st, 2, content_opt, -1, SQLITE_TRANSIENT);
+		else sqlite3_bind_null(st, 2);
+		if (edited_at_opt) sqlite3_bind_text(st, 3, edited_at_opt, -1, SQLITE_TRANSIENT);
+		else sqlite3_bind_null(st, 3);
+		sqlite3_bind_text(st, 4, msg_id, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 5, channel_id, -1, SQLITE_TRANSIENT);
+		sqlite3_step(st);
+		sqlite3_reset(st);
+		bump_chan_rev_locked(channel_id);
+		mark_chat_dirty_locked(channel_id, &notify);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	if (notify) async_snap_notify_chat_dirty(channel_id);
+	store_wake_ui();
+}
+
+void store_update_channel_preview(const char *channel_id, const char *author_id, const char *preview_text, int64_t ts_ms, const char *msg_id) {
+	if (!channel_id || !channel_id[0]) return;
+	bool notify = false;
+	pthread_mutex_lock(&g_db_lock);
+	static const char *sql =
+		"UPDATE channels SET "
+		"last_msg_preview=?, "
+		"last_msg_author_id=?, "
+		"last_msg_ts=CASE WHEN ?>0 THEN ? ELSE last_msg_ts END, "
+		"last_message_id=CASE WHEN ?!='' THEN ? ELSE last_message_id END "
+		"WHERE id=? AND (? >= COALESCE(last_msg_ts,0) OR COALESCE(last_msg_preview,'')='')";
+	sqlite3_stmt *st = prep_cached_locked(&g_st_upd_chan_preview, sql);
+	if (st) {
+		sqlite3_bind_text(st, 1, preview_text ? preview_text : "", -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 2, author_id ? author_id : "", -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int64(st, 3, ts_ms);
+		sqlite3_bind_int64(st, 4, ts_ms);
+		sqlite3_bind_text(st, 5, msg_id ? msg_id : "", -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 6, msg_id ? msg_id : "", -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 7, channel_id, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int64(st, 8, ts_ms);
+		sqlite3_step(st);
+		sqlite3_reset(st);
+		if (sqlite3_changes(g_db) > 0) {
+			atomic_fetch_add_explicit(&g_rev, 1, memory_order_release);
+			atomic_fetch_add_explicit(&g_list_rev, 1, memory_order_release);
+			mark_lists_dirty_locked(&notify);
+		}
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	if (notify) async_snap_notify_lists_dirty();
+}
+
+static void build_fallback_preview(const char *content, int flags, int is_forwarded, int msg_type,
+	const char *call_ended_ts, const char *att_json, const char *stk_json, const char *emb_json, char *out, size_t n) {
+	if (!out || n == 0) return;
+	out[0] = '\0';
+	if (msg_type == 3) {
+		snprintf(out, n, (call_ended_ts && call_ended_ts[0]) ? "Call ended" : "Started a call");
+		return;
+	}
+	if (content && content[0]) {
+		text_spans_strip_preview(content, out, n);
+		if (out[0]) return;
+	}
+	switch (msg_type) {
+	case 1: snprintf(out, n, "Added someone to the group"); return;
+	case 2: snprintf(out, n, "Left or removed someone"); return;
+	case 4: snprintf(out, n, "Changed the channel name"); return;
+	case 5: snprintf(out, n, "Changed the channel icon"); return;
+	case 6: snprintf(out, n, "Pinned a message"); return;
+	case 7: snprintf(out, n, "Joined the server"); return;
+	case 8: case 9: case 10: case 11: snprintf(out, n, "Boosted the server"); return;
+	case 18: snprintf(out, n, "Started a thread"); return;
+	case 20: snprintf(out, n, "Used a command"); return;
+	default: break;
+	}
+	if (is_forwarded) { snprintf(out, n, "Forwarded message"); return; }
+	if (flags & ZTD_MSG_FLAG_VOICE) { snprintf(out, n, "Voice message"); return; }
+	if (stk_json && stk_json[0] && strcmp(stk_json, "[]") != 0) {
+		snprintf(out, n, "Sticker");
+		return;
+	}
+	if (att_json && att_json[0] && strcmp(att_json, "[]") != 0) {
+		struct ztd_attachment att;
+		if (msg_parse_attachments(att_json, &att, 1) > 0) {
+			if (strncmp(att.content_type, "image/", 6) == 0) snprintf(out, n, "Sent an image");
+			else if (strncmp(att.content_type, "video/", 6) == 0) snprintf(out, n, "Sent a video");
+			else if (strncmp(att.content_type, "audio/", 6) == 0) snprintf(out, n, "Sent an audio file");
+			else if (att.filename[0]) snprintf(out, n, "%s", att.filename);
+			else snprintf(out, n, "Sent an attachment");
+		} else {
+			snprintf(out, n, "Sent an attachment");
+		}
+		return;
+	}
+	if (emb_json && emb_json[0] && strcmp(emb_json, "[]") != 0) {
+		snprintf(out, n, "Sent an embed");
+	}
+}
+
+void store_recompute_channel_preview(const char *channel_id) {
+	if (!channel_id || !channel_id[0]) return;
+	bool notify = false;
+	char msg_id[32] = "";
+	char author_id[32] = "";
+	char preview[160] = "";
+	int64_t ts_ms = 0;
+	pthread_mutex_lock(&g_db_lock);
+	static const char *sel_sql =
+		"SELECT id,author_id,content,snowflake,flags,is_forwarded,attachments_json,stickers_json,embeds_json,msg_type,call_ended_ts "
+		"FROM messages WHERE channel_id=? ORDER BY snowflake DESC LIMIT 1";
+	sqlite3_stmt *sel = prep_cached_locked(&g_st_recomp_msg_sel, sel_sql);
+	if (!sel) {
+		pthread_mutex_unlock(&g_db_lock);
+		return;
+	}
+	sqlite3_bind_text(sel, 1, channel_id, -1, SQLITE_TRANSIENT);
+	if (sqlite3_step(sel) == SQLITE_ROW) {
+		copy_col(sel, 0, msg_id, sizeof(msg_id));
+		copy_col(sel, 1, author_id, sizeof(author_id));
+		const char *content = (const char *)sqlite3_column_text(sel, 2);
+		uint64_t sf = (uint64_t)sqlite3_column_int64(sel, 3);
+		int flags = sqlite3_column_int(sel, 4);
+		int is_fwd = sqlite3_column_int(sel, 5);
+		const char *att_json = (const char *)sqlite3_column_text(sel, 6);
+		const char *stk_json = (const char *)sqlite3_column_text(sel, 7);
+		const char *emb_json = (const char *)sqlite3_column_text(sel, 8);
+		int msg_type = sqlite3_column_int(sel, 9);
+		const char *call_ended_ts = (const char *)sqlite3_column_text(sel, 10);
+		if (sf > 0) ts_ms = (int64_t)((sf >> 22) + 1420070400000ULL);
+		build_fallback_preview(content, flags, is_fwd, msg_type, call_ended_ts, att_json, stk_json, emb_json, preview, sizeof(preview));
+	}
+	sqlite3_reset(sel);
+
+	sqlite3_stmt *upd = prep_cached_locked(&g_st_recomp_chan_upd,
+		"UPDATE channels SET last_msg_preview=?, last_msg_author_id=?, last_msg_ts=?, last_message_id=? WHERE id=?");
+	if (upd) {
+		sqlite3_bind_text(upd, 1, preview, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(upd, 2, author_id, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int64(upd, 3, ts_ms);
+		sqlite3_bind_text(upd, 4, msg_id, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(upd, 5, channel_id, -1, SQLITE_TRANSIENT);
+		sqlite3_step(upd);
+		sqlite3_reset(upd);
+		if (sqlite3_changes(g_db) > 0) {
+			atomic_fetch_add_explicit(&g_rev, 1, memory_order_release);
+			atomic_fetch_add_explicit(&g_list_rev, 1, memory_order_release);
+			mark_lists_dirty_locked(&notify);
+		}
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	if (notify) async_snap_notify_lists_dirty();
+}
+
+bool store_find_user_dm(const char *user_id, char *ch_id_out, size_t n) {
+	if (ch_id_out && n > 0) ch_id_out[0] = '\0';
+	if (!user_id || !user_id[0] || !ch_id_out || n == 0) return false;
+	bool found = false;
+	pthread_mutex_lock(&g_db_lock);
+	sqlite3_stmt *st = prep_cached_locked(&g_st_find_user_dm,
+		"SELECT id FROM channels WHERE type=1 AND recipient_id=? LIMIT 1");
+	if (st) {
+		sqlite3_bind_text(st, 1, user_id, -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(st) == SQLITE_ROW) {
+			copy_col(st, 0, ch_id_out, n);
+			found = ch_id_out[0] != '\0';
+		}
+		sqlite3_reset(st);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	return found;
+}
+
+bool store_get_guild_channel_name(const char *channel_id, char *out, size_t n) {
+	if (out && n > 0) out[0] = '\0';
+	if (!channel_id || !channel_id[0] || !out || n == 0) return false;
+	bool found = false;
+	pthread_mutex_lock(&g_db_lock);
+	sqlite3_stmt *st = prep_cached_locked(&g_st_get_gchan_name,
+		"SELECT name FROM channels WHERE id=? LIMIT 1");
+	if (st) {
+		sqlite3_bind_text(st, 1, channel_id, -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(st) == SQLITE_ROW) {
+			copy_col(st, 0, out, n);
+			found = out[0] != '\0';
+		}
+		sqlite3_reset(st);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	return found;
 }
 
 void store_delete_message(const char *channel_id, const char *msg_id) {
@@ -660,8 +1276,8 @@ int store_get_dms(struct ztd_channel *out, int max) {
 	if (!out || max <= 0) return 0;
 	pthread_mutex_lock(&g_db_lock);
 	static const char *sql =
-		"SELECT id,guild_id,type,name,topic,position,last_message_id,recipient_id,recipient_name,recipient_avatar,unread_count,updated_at "
-		"FROM channels WHERE type IN (1,3) ORDER BY updated_at DESC LIMIT ?";
+		"SELECT id,guild_id,type,name,topic,position,last_message_id,last_msg_preview,last_msg_author_id,last_msg_ts,recipient_id,recipient_name,recipient_avatar,unread_count,updated_at "
+		"FROM channels WHERE type IN (1,3) ORDER BY MAX(COALESCE(updated_at,0), COALESCE(last_msg_ts,0)) DESC LIMIT ?";
 	sqlite3_stmt *st = prep_cached_locked(&g_st_get_dms, sql);
 	if (st) {
 		sqlite3_bind_int(st, 1, max);
@@ -675,11 +1291,14 @@ int store_get_dms(struct ztd_channel *out, int max) {
 			copy_col(st, 4, c->topic, sizeof(c->topic));
 			c->position = sqlite3_column_int(st, 5);
 			copy_col(st, 6, c->last_message_id, sizeof(c->last_message_id));
-			copy_col(st, 7, c->recipient_id, sizeof(c->recipient_id));
-			copy_col(st, 8, c->recipient_name, sizeof(c->recipient_name));
-			copy_col(st, 9, c->recipient_avatar, sizeof(c->recipient_avatar));
-			c->unread_count = sqlite3_column_int(st, 10);
-			c->updated_at = sqlite3_column_int64(st, 11);
+			copy_col(st, 7, c->last_msg_preview, sizeof(c->last_msg_preview));
+			copy_col(st, 8, c->last_msg_author_id, sizeof(c->last_msg_author_id));
+			c->last_msg_ts = sqlite3_column_int64(st, 9);
+			copy_col(st, 10, c->recipient_id, sizeof(c->recipient_id));
+			copy_col(st, 11, c->recipient_name, sizeof(c->recipient_name));
+			copy_col(st, 12, c->recipient_avatar, sizeof(c->recipient_avatar));
+			c->unread_count = sqlite3_column_int(st, 13);
+			c->updated_at = sqlite3_column_int64(st, 14);
 		}
 		sqlite3_reset(st);
 	}
@@ -691,8 +1310,12 @@ int store_get_guilds(struct ztd_guild *out, int max) {
 	int n = 0;
 	if (!out || max <= 0) return 0;
 	pthread_mutex_lock(&g_db_lock);
-	sqlite3_stmt *st = prep_cached_locked(&g_st_get_guilds,
-		"SELECT id,name,icon,position FROM guilds ORDER BY position ASC, name COLLATE NOCASE ASC LIMIT ?");
+	static const char *sql =
+		"SELECT id,name,icon,owner_id,position,joined_at_ms,sort_order FROM guilds "
+		"ORDER BY CASE WHEN sort_order >= 0 THEN 1 ELSE 0 END ASC, "
+		"CASE WHEN sort_order >= 0 THEN sort_order ELSE 0 END ASC, "
+		"joined_at_ms DESC, CAST(id AS INTEGER) DESC LIMIT ?";
+	sqlite3_stmt *st = prep_cached_locked(&g_st_get_guilds, sql);
 	if (st) {
 		sqlite3_bind_int(st, 1, max);
 		while (sqlite3_step(st) == SQLITE_ROW && n < max) {
@@ -701,7 +1324,10 @@ int store_get_guilds(struct ztd_guild *out, int max) {
 			copy_col(st, 0, g->id, sizeof(g->id));
 			copy_col(st, 1, g->name, sizeof(g->name));
 			copy_col(st, 2, g->icon, sizeof(g->icon));
-			g->position = sqlite3_column_int(st, 3);
+			copy_col(st, 3, g->owner_id, sizeof(g->owner_id));
+			g->position = sqlite3_column_int(st, 4);
+			g->joined_at_ms = sqlite3_column_int64(st, 5);
+			g->sort_order = sqlite3_column_int(st, 6);
 		}
 		sqlite3_reset(st);
 	}
@@ -714,9 +1340,9 @@ int store_get_guild_channels(const char *guild_id, struct ztd_channel *out, int 
 	if (!guild_id || !guild_id[0] || !out || max <= 0) return 0;
 	pthread_mutex_lock(&g_db_lock);
 	static const char *sql =
-		"SELECT id,guild_id,parent_id,type,name,topic,position,last_message_id,recipient_id,recipient_name,recipient_avatar,unread_count,updated_at "
-		"FROM channels WHERE guild_id=? AND type IN (0,2,5,10,11,12,15,16) "
-		"ORDER BY CASE type WHEN 5 THEN 0 WHEN 0 THEN 1 WHEN 15 THEN 2 WHEN 16 THEN 3 WHEN 10 THEN 4 WHEN 11 THEN 4 WHEN 12 THEN 4 WHEN 2 THEN 5 ELSE 6 END, "
+		"SELECT id,guild_id,parent_id,type,name,topic,position,last_message_id,recipient_id,recipient_name,recipient_avatar,unread_count,flags,updated_at "
+		"FROM channels WHERE guild_id=? AND type IN (0,2,4,5,10,11,12,15,16) "
+		"ORDER BY CASE type WHEN 4 THEN 0 WHEN 5 THEN 1 WHEN 0 THEN 2 WHEN 15 THEN 3 WHEN 16 THEN 4 WHEN 10 THEN 5 WHEN 11 THEN 5 WHEN 12 THEN 5 WHEN 2 THEN 6 ELSE 7 END, "
 		"position ASC, name COLLATE NOCASE ASC LIMIT ?";
 	sqlite3_stmt *st = prep_cached_locked(&g_st_get_gchans, sql);
 	if (st) {
@@ -737,7 +1363,8 @@ int store_get_guild_channels(const char *guild_id, struct ztd_channel *out, int 
 			copy_col(st, 9, c->recipient_name, sizeof(c->recipient_name));
 			copy_col(st, 10, c->recipient_avatar, sizeof(c->recipient_avatar));
 			c->unread_count = sqlite3_column_int(st, 11);
-			c->updated_at = sqlite3_column_int64(st, 12);
+			c->flags = (uint32_t)sqlite3_column_int(st, 12);
+			c->updated_at = sqlite3_column_int64(st, 13);
 		}
 		sqlite3_reset(st);
 	}
@@ -750,9 +1377,17 @@ int store_get_friends(struct ztd_user *out, int max) {
 	if (!out || max <= 0) return 0;
 	pthread_mutex_lock(&g_db_lock);
 	static const char *sql =
-		"SELECT id,username,global_name,avatar,status,is_friend FROM users WHERE is_friend=1 "
-		"ORDER BY CASE status WHEN 'online' THEN 0 WHEN 'idle' THEN 1 WHEN 'dnd' THEN 2 ELSE 3 END, "
-		"COALESCE(NULLIF(global_name,''),username) COLLATE NOCASE ASC LIMIT ?";
+		"SELECT u.id,u.username,u.global_name,u.avatar,u.status,u.custom_status,"
+		"COALESCE(c.id,''),COALESCE(c.last_msg_preview,''),COALESCE(c.last_msg_author_id,''),COALESCE(c.last_msg_ts,0),"
+		"u.is_friend "
+		"FROM users u "
+		"LEFT JOIN channels c ON c.id = ("
+		"  SELECT id FROM channels WHERE type=1 AND recipient_id=u.id "
+		"  ORDER BY MAX(COALESCE(updated_at,0), COALESCE(last_msg_ts,0)) DESC LIMIT 1"
+		") "
+		"WHERE u.is_friend=1 "
+		"ORDER BY CASE u.status WHEN 'online' THEN 0 WHEN 'idle' THEN 1 WHEN 'dnd' THEN 2 ELSE 3 END, "
+		"COALESCE(NULLIF(u.global_name,''),u.username) COLLATE NOCASE ASC LIMIT ?";
 	sqlite3_stmt *st = prep_cached_locked(&g_st_get_friends, sql);
 	if (st) {
 		sqlite3_bind_int(st, 1, max);
@@ -764,7 +1399,12 @@ int store_get_friends(struct ztd_user *out, int max) {
 			copy_col(st, 2, u->global_name, sizeof(u->global_name));
 			copy_col(st, 3, u->avatar, sizeof(u->avatar));
 			copy_col(st, 4, u->status, sizeof(u->status));
-			u->is_friend = sqlite3_column_int(st, 5);
+			copy_col(st, 5, u->custom_status, sizeof(u->custom_status));
+			copy_col(st, 6, u->dm_channel_id, sizeof(u->dm_channel_id));
+			copy_col(st, 7, u->last_msg_preview, sizeof(u->last_msg_preview));
+			copy_col(st, 8, u->last_msg_author_id, sizeof(u->last_msg_author_id));
+			u->last_msg_ts = sqlite3_column_int64(st, 9);
+			u->is_friend = sqlite3_column_int(st, 10);
 		}
 		sqlite3_reset(st);
 	}
@@ -790,10 +1430,63 @@ static int read_msg_rows(sqlite3_stmt *st, struct ztd_message *out, int max) {
 		copy_col(st, 10, m->reply_preview, sizeof(m->reply_preview));
 		m->snowflake = (uint64_t)sqlite3_column_int64(st, 11);
 		m->flags = sqlite3_column_int(st, 12);
-		copy_col(st, 13, m->attachments_json, sizeof(m->attachments_json));
-		copy_col(st, 14, m->stickers_json, sizeof(m->stickers_json));
-		copy_col(st, 15, m->reactions_json, sizeof(m->reactions_json));
+		m->is_forwarded = sqlite3_column_int(st, 13);
+		copy_col(st, 14, m->forward_ts, sizeof(m->forward_ts));
+		copy_col(st, 15, m->attachments_json, sizeof(m->attachments_json));
+		copy_col(st, 16, m->stickers_json, sizeof(m->stickers_json));
+		copy_col(st, 17, m->reactions_json, sizeof(m->reactions_json));
+		copy_col(st, 18, m->embeds_json, sizeof(m->embeds_json));
+		m->msg_type = (uint8_t)sqlite3_column_int(st, 19);
+		copy_col(st, 20, m->call_ended_ts, sizeof(m->call_ended_ts));
+		copy_col(st, 21, m->call_participants_json, sizeof(m->call_participants_json));
 	}
+	return n;
+}
+
+int store_count_older_messages(const char *channel_id, uint64_t before_sf) {
+	if (!channel_id || !channel_id[0]) return 0;
+	int cnt = 0;
+	pthread_mutex_lock(&g_db_lock);
+	if (g_db) {
+		if (before_sf > 0) {
+			static const char *sql_b = "SELECT COUNT(*) FROM messages WHERE channel_id=? AND snowflake<?";
+			sqlite3_stmt *st = prep_cached_locked(&g_st_count_older, sql_b);
+			if (st) {
+				sqlite3_bind_text(st, 1, channel_id, -1, SQLITE_TRANSIENT);
+				sqlite3_bind_int64(st, 2, (int64_t)before_sf);
+				if (sqlite3_step(st) == SQLITE_ROW) cnt = sqlite3_column_int(st, 0);
+				sqlite3_reset(st);
+			}
+		} else {
+			static const char *sql_all = "SELECT COUNT(*) FROM messages WHERE channel_id=?";
+			sqlite3_stmt *st = NULL;
+			if (sqlite3_prepare_v2(g_db, sql_all, -1, &st, NULL) == SQLITE_OK) {
+				sqlite3_bind_text(st, 1, channel_id, -1, SQLITE_TRANSIENT);
+				if (sqlite3_step(st) == SQLITE_ROW) cnt = sqlite3_column_int(st, 0);
+				sqlite3_finalize(st);
+			}
+		}
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	return cnt;
+}
+
+int store_get_messages_after(const char *channel_id, uint64_t after_sf, struct ztd_message *out, int max) {
+	int n = 0;
+	if (!channel_id || !channel_id[0] || !out || max <= 0) return 0;
+	pthread_mutex_lock(&g_db_lock);
+	static const char *sql =
+		"SELECT id,channel_id,author_id,author_name,author_avatar,content,timestamp,edited_at,reply_to_id,reply_author,reply_preview,snowflake,flags,is_forwarded,forward_ts,attachments_json,stickers_json,reactions_json,embeds_json,msg_type,call_ended_ts,call_participants "
+		"FROM messages WHERE channel_id=? AND snowflake>? ORDER BY snowflake ASC LIMIT ?";
+	sqlite3_stmt *st = prep_cached_locked(&g_st_get_msgs_after, sql);
+	if (st) {
+		sqlite3_bind_text(st, 1, channel_id, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int64(st, 2, (int64_t)after_sf);
+		sqlite3_bind_int(st, 3, max);
+		n = read_msg_rows(st, out, max);
+		sqlite3_reset(st);
+	}
+	pthread_mutex_unlock(&g_db_lock);
 	return n;
 }
 
@@ -803,7 +1496,7 @@ int store_get_messages_window(const char *channel_id, uint64_t before_sf, struct
 	pthread_mutex_lock(&g_db_lock);
 	if (before_sf == 0) {
 		static const char *sql =
-			"SELECT id,channel_id,author_id,author_name,author_avatar,content,timestamp,edited_at,reply_to_id,reply_author,reply_preview,snowflake,flags,attachments_json,stickers_json,reactions_json FROM ("
+			"SELECT id,channel_id,author_id,author_name,author_avatar,content,timestamp,edited_at,reply_to_id,reply_author,reply_preview,snowflake,flags,is_forwarded,forward_ts,attachments_json,stickers_json,reactions_json,embeds_json,msg_type,call_ended_ts,call_participants FROM ("
 			"  SELECT * FROM messages WHERE channel_id=? ORDER BY snowflake DESC LIMIT ?"
 			") ORDER BY snowflake ASC";
 		sqlite3_stmt *st = prep_cached_locked(&g_st_get_msgs, sql);
@@ -815,7 +1508,7 @@ int store_get_messages_window(const char *channel_id, uint64_t before_sf, struct
 		}
 	} else {
 		static const char *sql_b =
-			"SELECT id,channel_id,author_id,author_name,author_avatar,content,timestamp,edited_at,reply_to_id,reply_author,reply_preview,snowflake,flags,attachments_json,stickers_json,reactions_json FROM ("
+			"SELECT id,channel_id,author_id,author_name,author_avatar,content,timestamp,edited_at,reply_to_id,reply_author,reply_preview,snowflake,flags,is_forwarded,forward_ts,attachments_json,stickers_json,reactions_json,embeds_json,msg_type,call_ended_ts,call_participants FROM ("
 			"  SELECT * FROM messages WHERE channel_id=? AND snowflake<? ORDER BY snowflake DESC LIMIT ?"
 			") ORDER BY snowflake ASC";
 		sqlite3_stmt *st = prep_cached_locked(&g_st_get_msgs_before, sql_b);
@@ -864,7 +1557,7 @@ bool store_get_user(const char *id, struct ztd_user *out) {
 	bool ok = false;
 	pthread_mutex_lock(&g_db_lock);
 	sqlite3_stmt *st = prep_cached_locked(&g_st_get_user,
-		"SELECT id,username,global_name,avatar,status,is_friend FROM users WHERE id=?");
+		"SELECT id,username,global_name,avatar,status,custom_status,is_friend FROM users WHERE id=?");
 	if (st) {
 		sqlite3_bind_text(st, 1, id, -1, SQLITE_TRANSIENT);
 		if (sqlite3_step(st) == SQLITE_ROW) {
@@ -874,7 +1567,8 @@ bool store_get_user(const char *id, struct ztd_user *out) {
 			copy_col(st, 2, out->global_name, sizeof(out->global_name));
 			copy_col(st, 3, out->avatar, sizeof(out->avatar));
 			copy_col(st, 4, out->status, sizeof(out->status));
-			out->is_friend = sqlite3_column_int(st, 5);
+			copy_col(st, 5, out->custom_status, sizeof(out->custom_status));
+			out->is_friend = sqlite3_column_int(st, 6);
 			ok = true;
 		}
 		sqlite3_reset(st);
@@ -1053,8 +1747,7 @@ int msg_parse_reactions(const char *json, struct ztd_reaction *out, int max) {
 			}
 		}
 		if (!has_cd) r->count_normal = r->count;
-		if (r->id[0]) snprintf(r->key, sizeof(r->key), "%s:%s", r->name, r->id);
-		else snprintf(r->key, sizeof(r->key), "%s", r->name);
+		store_normalize_emoji_key(r->name, r->id, r->key, sizeof(r->key));
 	}
 	return n;
 }
@@ -1129,6 +1822,25 @@ int store_get_all_emojis(struct ztd_emoji *out, int max) {
 	}
 	pthread_mutex_unlock(&g_db_lock);
 	return n;
+}
+
+uint64_t store_get_emoji_guild_id(uint64_t emoji_id) {
+	if (emoji_id == 0) return 0;
+	char id_str[32];
+	snprintf(id_str, sizeof(id_str), "%llu", (unsigned long long)emoji_id);
+	char gid_str[32] = "";
+	pthread_mutex_lock(&g_db_lock);
+	if (!g_db) { pthread_mutex_unlock(&g_db_lock); return 0; }
+	sqlite3_stmt *st = NULL;
+	if (sqlite3_prepare_v2(g_db, "SELECT guild_id FROM guild_emojis WHERE id=? LIMIT 1", -1, &st, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(st, 1, id_str, -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(st) == SQLITE_ROW) {
+			copy_col(st, 0, gid_str, sizeof(gid_str));
+		}
+		sqlite3_finalize(st);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	return gid_str[0] ? snowflake_to_u64(gid_str) : 0;
 }
 
 void store_upsert_sticker(const struct ztd_sticker *s) {
@@ -1233,9 +1945,31 @@ int store_get_recent_emojis(struct ztd_recent_emoji *out, int max) {
 
 #define MAX_STORE_REACTS 32
 
+void store_normalize_emoji_key(const char *emoji_name, const char *emoji_id, char *out, size_t out_n) {
+	if (!out || out_n == 0) return;
+	out[0] = '\0';
+	if (emoji_id && emoji_id[0]) {
+		snprintf(out, out_n, "%s", emoji_id);
+		return;
+	}
+	if (!emoji_name || !emoji_name[0]) return;
+	size_t pos = 0;
+	for (const unsigned char *p = (const unsigned char *)emoji_name; *p && pos + 1 < out_n; ) {
+		/* Strip UTF-8 encoding of U+FE0F (0xEF 0xB8 0x8F) */
+		if (p[0] == 0xEF && p[1] == 0xB8 && p[2] == 0x8F) {
+			p += 3;
+			continue;
+		}
+		out[pos++] = (char)*p++;
+	}
+	out[pos] = '\0';
+}
+
 static bool reaction_matches(const struct ztd_reaction *r, const char *name, const char *id) {
-	if (id && id[0]) return strcmp(r->id, id) == 0;
-	return !r->id[0] && strcmp(r->name, name ? name : "") == 0;
+	char ka[128], kb[128];
+	store_normalize_emoji_key(r->name, r->id, ka, sizeof(ka));
+	store_normalize_emoji_key(name, id, kb, sizeof(kb));
+	return ka[0] && kb[0] && strcmp(ka, kb) == 0;
 }
 
 static int load_reactions_locked(const char *msg_id, struct ztd_reaction out[MAX_STORE_REACTS]) {
@@ -1292,62 +2026,120 @@ static void save_reactions_locked(const char *channel_id, const char *msg_id,
 	}
 }
 
-void store_reaction_add(const char *channel_id, const char *msg_id, const char *emoji_name, const char *emoji_id, int animated, bool burst, bool is_me) {
-	if (!msg_id || !msg_id[0]) return;
+bool store_apply_reaction_delta(const char *channel_id, const char *msg_id,
+	const char *emoji_name, const char *emoji_id, int animated,
+	bool burst, bool is_me, bool add, bool from_gateway,
+	int count_normal_opt, int count_burst_opt) {
+	if (!msg_id || !msg_id[0]) return false;
+	bool changed = false;
 	bool notify = false;
 	pthread_mutex_lock(&g_db_lock);
-	if (!g_db) { pthread_mutex_unlock(&g_db_lock); return; }
+	if (!g_db) { pthread_mutex_unlock(&g_db_lock); return false; }
 	struct ztd_reaction arr[MAX_STORE_REACTS];
+	struct ztd_reaction out[MAX_STORE_REACTS];
 	int len = load_reactions_locked(msg_id, arr);
 	int found = -1;
 	for (int i = 0; i < len; i++) {
 		if (reaction_matches(&arr[i], emoji_name, emoji_id)) { found = i; break; }
 	}
-	if (found < 0) {
-		if (len >= MAX_STORE_REACTS) { pthread_mutex_unlock(&g_db_lock); return; }
-		found = len++;
-		memset(&arr[found], 0, sizeof(arr[found]));
-		snprintf(arr[found].name, sizeof(arr[found].name), "%s", emoji_name ? emoji_name : "");
-		if (emoji_id && emoji_id[0]) snprintf(arr[found].id, sizeof(arr[found].id), "%s", emoji_id);
-		arr[found].animated = animated ? 1 : 0;
+	bool has_exact = (count_normal_opt >= 0 || count_burst_opt >= 0);
+
+	if (add) {
+		if (found < 0) {
+			if (len >= MAX_STORE_REACTS) { pthread_mutex_unlock(&g_db_lock); return false; }
+			found = len++;
+			memset(&arr[found], 0, sizeof(arr[found]));
+			snprintf(arr[found].name, sizeof(arr[found].name), "%s", emoji_name ? emoji_name : "");
+			if (emoji_id && emoji_id[0]) snprintf(arr[found].id, sizeof(arr[found].id), "%s", emoji_id);
+			arr[found].animated = animated ? 1 : 0;
+			store_normalize_emoji_key(arr[found].name, arr[found].id, arr[found].key, sizeof(arr[found].key));
+		} else if (!arr[found].name[0] && emoji_name && emoji_name[0]) {
+			snprintf(arr[found].name, sizeof(arr[found].name), "%s", emoji_name);
+		}
+
+		struct ztd_reaction *r = &arr[found];
+		if (has_exact) {
+			if (count_normal_opt >= 0) r->count_normal = count_normal_opt;
+			if (count_burst_opt >= 0) r->count_burst = count_burst_opt;
+			r->count = r->count_normal + r->count_burst;
+			if (is_me) {
+				if (burst) r->me_burst = 1;
+				else r->me = 1;
+			}
+			changed = true;
+		} else if (from_gateway && is_me) {
+			bool already = burst ? (r->me_burst != 0) : (r->me != 0);
+			if (!already) {
+				if (burst) { r->count_burst++; r->me_burst = 1; }
+				else { r->count_normal++; r->me = 1; }
+				r->count = r->count_normal + r->count_burst;
+				changed = true;
+			}
+		} else {
+			if (burst) { r->count_burst++; if (is_me) r->me_burst = 1; }
+			else { r->count_normal++; if (is_me) r->me = 1; }
+			r->count = r->count_normal + r->count_burst;
+			changed = true;
+		}
+		if (r->count_normal < 0) r->count_normal = 0;
+		if (r->count_burst < 0) r->count_burst = 0;
+		if (r->count < 0) r->count = 0;
+		int olen = 0;
+		for (int i = 0; i < len; i++) {
+			if (arr[i].count <= 0) continue;
+			out[olen++] = arr[i];
+		}
+		if (changed) save_reactions_locked(channel_id, msg_id, out, olen, &notify);
+	} else {
+		if (found < 0) {
+			pthread_mutex_unlock(&g_db_lock);
+			return false;
+		}
+		struct ztd_reaction *r = &arr[found];
+		if (has_exact) {
+			if (count_normal_opt >= 0) r->count_normal = count_normal_opt;
+			if (count_burst_opt >= 0) r->count_burst = count_burst_opt;
+			r->count = r->count_normal + r->count_burst;
+			if (is_me) {
+				if (burst) r->me_burst = 0;
+				else r->me = 0;
+			}
+			changed = true;
+		} else if (from_gateway && is_me) {
+			bool already_set = burst ? (r->me_burst != 0) : (r->me != 0);
+			if (already_set) {
+				if (burst) { if (r->count_burst > 0) r->count_burst--; r->me_burst = 0; }
+				else { if (r->count_normal > 0) r->count_normal--; r->me = 0; }
+				r->count = r->count_normal + r->count_burst;
+				changed = true;
+			}
+		} else {
+			if (burst) { if (r->count_burst > 0) r->count_burst--; if (is_me) r->me_burst = 0; }
+			else { if (r->count_normal > 0) r->count_normal--; if (is_me) r->me = 0; }
+			r->count = r->count_normal + r->count_burst;
+			changed = true;
+		}
+		if (r->count_normal < 0) r->count_normal = 0;
+		if (r->count_burst < 0) r->count_burst = 0;
+		if (r->count < 0) r->count = 0;
+		int olen = 0;
+		for (int i = 0; i < len; i++) {
+			if (arr[i].count <= 0) continue;
+			out[olen++] = arr[i];
+		}
+		if (changed) save_reactions_locked(channel_id, msg_id, out, olen, &notify);
 	}
-	arr[found].count++;
-	if (burst) arr[found].count_burst++;
-	else arr[found].count_normal++;
-	if (is_me) {
-		if (burst) arr[found].me_burst = 1;
-		else arr[found].me = 1;
-	}
-	save_reactions_locked(channel_id, msg_id, arr, len, &notify);
 	pthread_mutex_unlock(&g_db_lock);
 	if (notify) async_snap_notify_chat_dirty(channel_id);
+	return changed;
+}
+
+void store_reaction_add(const char *channel_id, const char *msg_id, const char *emoji_name, const char *emoji_id, int animated, bool burst, bool is_me) {
+	store_apply_reaction_delta(channel_id, msg_id, emoji_name, emoji_id, animated, burst, is_me, true, false, -1, -1);
 }
 
 void store_reaction_remove(const char *channel_id, const char *msg_id, const char *emoji_name, const char *emoji_id, bool burst, bool is_me) {
-	if (!msg_id || !msg_id[0]) return;
-	bool notify = false;
-	pthread_mutex_lock(&g_db_lock);
-	if (!g_db) { pthread_mutex_unlock(&g_db_lock); return; }
-	struct ztd_reaction arr[MAX_STORE_REACTS];
-	struct ztd_reaction out[MAX_STORE_REACTS];
-	int len = load_reactions_locked(msg_id, arr);
-	int olen = 0;
-	for (int i = 0; i < len; i++) {
-		if (reaction_matches(&arr[i], emoji_name, emoji_id)) {
-			arr[i].count--;
-			if (arr[i].count <= 0) continue;
-			if (burst) { if (arr[i].count_burst > 0) arr[i].count_burst--; }
-			else { if (arr[i].count_normal > 0) arr[i].count_normal--; }
-			if (is_me) {
-				if (burst) arr[i].me_burst = 0;
-				else arr[i].me = 0;
-			}
-		}
-		out[olen++] = arr[i];
-	}
-	save_reactions_locked(channel_id, msg_id, out, olen, &notify);
-	pthread_mutex_unlock(&g_db_lock);
-	if (notify) async_snap_notify_chat_dirty(channel_id);
+	store_apply_reaction_delta(channel_id, msg_id, emoji_name, emoji_id, 0, burst, is_me, false, false, -1, -1);
 }
 
 void store_reaction_remove_all(const char *channel_id, const char *msg_id) {

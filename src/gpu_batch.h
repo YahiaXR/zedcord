@@ -11,6 +11,7 @@
 #define GPU_FMT_ALPHA8 3
 
 #define GPU_TEX_BUDGET_BYTES (16u * 1024u * 1024u)
+#define GPU_TEX_BUDGET_LOW_RAM_BYTES (12u * 1024u * 1024u)
 #define GPU_IDLE_TEX_BUDGET_BYTES (8u * 1024u * 1024u)
 #define GPU_MAX_UPLOADS_PER_FRAME 6
 #define GPU_MAX_UPLOAD_MS_PER_FRAME 1.5
@@ -50,6 +51,7 @@ bool gpu_tex_upload_pixels(gpu_tex_t tex, int w, int h, int fmt, const void *pix
 bool gpu_tex_upload_subrect_pixels(gpu_tex_t tex, int dx, int dy, int w, int h, int fmt, const void *pixels, int stride_bytes, bool force);
 bool gpu_tex_upload_subrect_noflush(gpu_tex_t tex, int dx, int dy, int w, int h, int fmt, const void *pixels, int stride_bytes, bool force);
 bool gpu_tex_valid(gpu_tex_t tex);
+bool gpu_tex_get_alloc_info(gpu_tex_t tex, int *w_out, int *h_out, int *fmt_out);
 void gpu_tex_pin(gpu_tex_t tex, bool pinned);
 int gpu_tex_width(gpu_tex_t tex);
 int gpu_tex_height(gpu_tex_t tex);
@@ -58,6 +60,9 @@ void gpu_tex_free(gpu_tex_t tex);
 
 void gpu_batch_trim_idle(size_t target_bytes);
 size_t gpu_batch_tex_bytes(void);
+size_t gpu_batch_tex_budget_bytes(void);
+bool gpu_batch_buffer_age_supported(void);
+int gpu_batch_query_buffer_age(void);
 
 void gpu_batch_rect(double x, double y, double w, double h, uint32_t rgb, float alpha);
 void gpu_batch_sdf_rect(double x, double y, double w, double h, double radius, double stroke_w, uint32_t rgb, float alpha);
@@ -65,6 +70,10 @@ void gpu_batch_sdf_circle(double cx, double cy, double r, double stroke_w, uint3
 void gpu_batch_sdf_line(double x0, double y0, double x1, double y1, double thickness, uint32_t rgb, float alpha);
 void gpu_batch_sdf_tri(double x0, double y0, double x1, double y1, double x2, double y2, uint32_t rgb, float alpha);
 void gpu_batch_status_badge(const char *status, double av_x, double av_y, double av_sz, uint32_t bg_rgb);
+
+void gpu_draw_wp81_back_arrow(double cx, double cy, double size, uint32_t color, bool with_circle_ring);
+void gpu_draw_wp81_settings_gear(double cx, double cy, double radius, uint32_t color, uint32_t ring_color, bool pressed);
+void gpu_draw_wp81_circle_button(double cx, double cy, double radius, uint32_t stroke_color, bool pressed);
 
 void gpu_batch_quad(gpu_tex_t tex, double u0, double v0, double u1, double v1,
 	double x, double y, double w, double h, float alpha);
@@ -74,7 +83,11 @@ void gpu_batch_quad_rounded(gpu_tex_t tex, double u0, double v0, double u1, doub
 	double x, double y, double w, double h, double radius_pt, float alpha);
 void gpu_batch_avatar_quad(gpu_tex_t tex, double u0, double v0, double u1, double v1,
 	double x, double y, double sz, bool has_cutout, float alpha);
+void gpu_batch_push_quad_3d(gpu_tex_t tex, bool is_glyph, bool is_color, const float xy[8],
+	double u0, double v0, double u1, double v1, uint32_t rgb, float alpha);
 
+void gpu_batch_alpha_quad(gpu_tex_t tex, double u0, double v0, double u1, double v1,
+	double x, double y, double w, double h, uint32_t rgb, float alpha);
 void gpu_batch_glyph_quad(gpu_tex_t tex, bool is_color, double u0, double v0, double u1, double v1,
 	double x, double y, double w, double h, uint32_t rgb, float alpha);
 

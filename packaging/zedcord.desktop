@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=ZEDCORD
+Comment=Native Metro Discord client
+Exec=zedcord
+Icon=zedcord
+Terminal=false
+Type=Application
+StartupWMClass=zedcord
+Categories=Network;InstantMessaging;

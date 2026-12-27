@@ -1,0 +1,54 @@
+# Maintainer: YahiaXR
+pkgname=zedcord
+pkgver=1.0.0
+pkgrel=1
+_tag="v1.0.0"
+pkgdesc="Native Metro Discord client for Linux and ztOS"
+arch=('x86_64' 'aarch64')
+url="https://github.com/YahiaXR/zedcord"
+license=('GPL-2.0-or-later')
+depends=(
+	'wayland'
+	'libxkbcommon'
+	'libglvnd'
+	'mesa'
+	'cairo'
+	'pango'
+	'freetype2'
+	'harfbuzz'
+	'fontconfig'
+	'libpng'
+	'libjpeg-turbo'
+	'curl'
+	'json-c'
+	'sqlite'
+	'openssl'
+	'zlib'
+	'qrencode'
+	'dbus'
+	'libwebp'
+	'pipewire'
+	'opus'
+	'libogg'
+	'ffmpeg'
+)
+makedepends=(
+	'gcc'
+	'pkgconf'
+	'wayland-protocols'
+	'python'
+)
+source=("${pkgname}-${_tag}.tar.gz::${url}/archive/refs/tags/${_tag}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+	cd "${srcdir}/zedcord-${_tag#v}"
+	make ARCH="$CARCH"
+}
+
+package() {
+	cd "${srcdir}/zedcord-${_tag#v}"
+	install -Dm755 zedcord "${pkgdir}/usr/bin/zedcord"
+	install -Dm644 packaging/zedcord.desktop "${pkgdir}/usr/share/applications/zedcord.desktop"
+	install -Dm644 packaging/zedcord.svg "${pkgdir}/usr/share/icons/hicolor/scalable/apps/zedcord.svg"
+}

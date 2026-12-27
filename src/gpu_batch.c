@@ -8,7 +8,7 @@
 #include <string.h>
 #include <time.h>
 
-#define MAX_BATCH_QUADS 4096
+#define MAX_BATCH_QUADS 2048
 #define MAX_BATCH_CMDS 512
 #define MAX_TEX_SLOTS 512
 #define XF_STACK_MAX 16
@@ -17,6 +17,12 @@
 #define PERSP_EYE 950.0
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
+#endif
+#ifndef M_SQRT1_2
+#define M_SQRT1_2 0.70710678118654752440
+#endif
+#ifndef EGL_BUFFER_AGE_EXT
+#define EGL_BUFFER_AGE_EXT 0x313D
 #endif
 
 enum {
@@ -193,10 +199,22 @@ static int g_pending_sc[4];
 static int g_vp_w = 1, g_vp_h = 1, g_vp_scale = 1;
 static struct gl_saved_state g_saved;
 
+static int g_cur_prog = -1;
+static GLuint g_cur_tex = 0;
+static bool g_cur_is_bgra = false;
+static bool g_bgra_known = false;
+static bool g_cur_blend = false;
+static bool g_blend_known = false;
+static bool g_cur_scissor = false;
+static bool g_scissor_known = false;
+static int g_cur_sc_box[4] = { 0, 0, 0, 0 };
+
 static struct tex_slot g_slots[MAX_TEX_SLOTS];
 static uint32_t g_next_gen = 1;
 static uint64_t g_tex_tick = 1;
 static size_t g_tex_bytes = 0;
+static size_t g_tex_budget_bytes = GPU_TEX_BUDGET_BYTES;
+static bool g_has_buffer_age = false;
 
 static int g_frame_uploads = 0;
 static double g_frame_upload_ms = 0.0;
@@ -407,9 +425,51 @@ static GLuint build_program(const char *fs_src) {
 	return p;
 }
 
+static bool egl_has_extension(const char *exts, const char *name) {
+	if (!exts || !name) return false;
+	size_t nlen = strlen(name);
+	const char *p = exts;
+	while ((p = strstr(p, name)) != NULL) {
+		bool start_ok = (p == exts || p[-1] == ' ');
+		char end_c = p[nlen];
+		bool end_ok = (end_c == '\0' || end_c == ' ');
+		if (start_ok && end_ok) return true;
+		p += nlen;
+	}
+	return false;
+}
+
+static size_t detect_tex_budget_bytes(void) {
+	FILE *f = fopen("/proc/meminfo", "r");
+	if (!f) return GPU_TEX_BUDGET_BYTES;
+	char line[128];
+	unsigned long long mem_kb = 0;
+	while (fgets(line, sizeof(line), f)) {
+		if (strncmp(line, "MemTotal:", 9) == 0) {
+			char *p = line + 9;
+			while (*p == ' ' || *p == '\t') p++;
+			mem_kb = strtoull(p, NULL, 10);
+			break;
+		}
+	}
+	fclose(f);
+	if (mem_kb > 0 && mem_kb <= 2097152ULL) {
+		return GPU_TEX_BUDGET_LOW_RAM_BYTES;
+	}
+	return GPU_TEX_BUDGET_BYTES;
+}
+
 void gpu_batch_init(void) {
 	if (g_inited) return;
 	if (!eglGetCurrentContext()) return;
+
+	g_tex_budget_bytes = detect_tex_budget_bytes();
+	EGLDisplay dpy = eglGetCurrentDisplay();
+	g_has_buffer_age = false;
+	if (dpy != EGL_NO_DISPLAY) {
+		const char *exts = eglQueryString(dpy, EGL_EXTENSIONS);
+		g_has_buffer_age = egl_has_extension(exts, "EGL_EXT_buffer_age");
+	}
 
 	g_prog[SH_SDF] = build_program(k_fs_sdf);
 	g_prog[SH_SPRITE] = build_program(k_fs_sprite);
@@ -487,6 +547,7 @@ void gpu_batch_shutdown(void) {
 	free(g_pack_buf);
 	g_pack_buf = NULL;
 	g_pack_cap = 0;
+	g_has_buffer_age = false;
 	g_inited = false;
 	g_in_frame = false;
 }
@@ -566,8 +627,19 @@ void gpu_batch_begin_frame(int w_pt, int h_pt, int scale, bool clear_bg, uint32_
 	glDisable(GL_DEPTH_TEST);
 	glDisable(GL_CULL_FACE);
 	glDisable(GL_SCISSOR_TEST);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 	glDisable(GL_BLEND);
 	glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+	g_cur_prog = -1;
+	g_cur_tex = 0;
+	g_cur_is_bgra = false;
+	g_bgra_known = false;
+	g_cur_blend = false;
+	g_blend_known = true;
+	g_cur_scissor = false;
+	g_scissor_known = true;
+	memset(g_cur_sc_box, 0, sizeof(g_cur_sc_box));
 
 	if (clear_bg) {
 		float r, g, b;
@@ -598,13 +670,6 @@ void gpu_batch_flush(void) {
 
 	glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)g_n_quads * 4u * sizeof(struct batch_vert)), g_verts, GL_STREAM_DRAW);
 
-	int bound_prog = -1;
-	GLuint bound_tex = 0;
-	bool cur_blend = false;
-	bool blend_known = false;
-	bool cur_sc = false;
-	bool sc_known = false;
-	int cur_sc_box[4] = { 0, 0, 0, 0 };
 	float aa = 1.0f / (float)g_vp_scale;
 	int draws = 0;
 
@@ -617,41 +682,47 @@ void gpu_batch_flush(void) {
 			if (!s || !s->gl_id) continue;
 			gl_id = s->gl_id;
 		}
-		if (bound_prog != cmd->shader) {
+		if (g_cur_prog != cmd->shader) {
 			glUseProgram(g_prog[cmd->shader]);
 			glUniform2f(g_u_vp[cmd->shader], (float)g_vp_w, (float)g_vp_h);
 			if (g_u_aa[cmd->shader] >= 0) glUniform1f(g_u_aa[cmd->shader], aa);
-			bound_prog = cmd->shader;
+			g_cur_prog = cmd->shader;
+			g_bgra_known = false;
 		}
-		if (cmd->shader == SH_SPRITE && g_u_is_bgra[cmd->shader] >= 0) {
+		if (cmd->shader == SH_SPRITE && g_u_is_bgra[cmd->shader] >= 0 &&
+		    (!g_bgra_known || g_cur_is_bgra != cmd->is_bgra)) {
 			glUniform1f(g_u_is_bgra[cmd->shader], cmd->is_bgra ? 1.0f : 0.0f);
+			g_cur_is_bgra = cmd->is_bgra;
+			g_bgra_known = true;
 		}
-		if (cmd->shader != SH_SDF && bound_tex != gl_id) {
+		if (cmd->shader != SH_SDF && g_cur_tex != gl_id) {
 			glBindTexture(GL_TEXTURE_2D, gl_id);
-			bound_tex = gl_id;
+			g_cur_tex = gl_id;
 		}
-		if (!blend_known || cur_blend != cmd->blend) {
+		if (!g_blend_known || g_cur_blend != cmd->blend) {
 			if (cmd->blend) {
 				glEnable(GL_BLEND);
 				glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 			} else {
 				glDisable(GL_BLEND);
 			}
-			cur_blend = cmd->blend;
-			blend_known = true;
+			g_cur_blend = cmd->blend;
+			g_blend_known = true;
 		}
-		bool sc_diff = !sc_known || (cur_sc != cmd->scissor) ||
-			(cmd->scissor && memcmp(cur_sc_box, cmd->sc, sizeof(cur_sc_box)) != 0);
+		bool sc_diff = !g_scissor_known || (g_cur_scissor != cmd->scissor) ||
+			(cmd->scissor && memcmp(g_cur_sc_box, cmd->sc, sizeof(g_cur_sc_box)) != 0);
 		if (sc_diff) {
 			if (cmd->scissor) {
-				glEnable(GL_SCISSOR_TEST);
-				glScissor(cmd->sc[0], cmd->sc[1], cmd->sc[2], cmd->sc[3]);
-				memcpy(cur_sc_box, cmd->sc, sizeof(cur_sc_box));
+				if (!g_scissor_known || !g_cur_scissor) glEnable(GL_SCISSOR_TEST);
+				if (!g_scissor_known || !g_cur_scissor || memcmp(g_cur_sc_box, cmd->sc, sizeof(g_cur_sc_box)) != 0) {
+					glScissor(cmd->sc[0], cmd->sc[1], cmd->sc[2], cmd->sc[3]);
+					memcpy(g_cur_sc_box, cmd->sc, sizeof(g_cur_sc_box));
+				}
 			} else {
 				glDisable(GL_SCISSOR_TEST);
 			}
-			cur_sc = cmd->scissor;
-			sc_known = true;
+			g_cur_scissor = cmd->scissor;
+			g_scissor_known = true;
 		}
 		glDrawElements(GL_TRIANGLES, cmd->count_quads * 6, GL_UNSIGNED_SHORT,
 			(const void *)(uintptr_t)((size_t)cmd->start_quad * 6u * sizeof(uint16_t)));
@@ -861,10 +932,10 @@ gpu_tex_t gpu_tex_create(int w, int h, int fmt) {
 	if (fmt < GPU_FMT_RGB565 || fmt > GPU_FMT_ALPHA8) return 0;
 
 	size_t bytes = fmt_bytes(w, h, fmt);
-	if (bytes <= GPU_TEX_BUDGET_BYTES) {
-		evict_to_budget(GPU_TEX_BUDGET_BYTES - bytes, false);
-		if (g_tex_bytes + bytes > GPU_TEX_BUDGET_BYTES) {
-			evict_to_budget(GPU_TEX_BUDGET_BYTES - bytes, true);
+	if (bytes <= g_tex_budget_bytes) {
+		evict_to_budget(g_tex_budget_bytes - bytes, false);
+		if (g_tex_bytes + bytes > g_tex_budget_bytes) {
+			evict_to_budget(g_tex_budget_bytes - bytes, true);
 		}
 	}
 
@@ -894,7 +965,9 @@ gpu_tex_t gpu_tex_create(int w, int h, int fmt) {
 	if (!gl_id) return 0;
 
 	GLint prev_tex = 0;
-	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+	if (!g_in_frame) {
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+	}
 	glBindTexture(GL_TEXTURE_2D, gl_id);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -904,8 +977,14 @@ gpu_tex_t gpu_tex_create(int w, int h, int fmt) {
 	GLenum gl_fmt, gl_type;
 	int bpp;
 	fmt_gl_params(fmt, &gl_fmt, &gl_type, &bpp);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 	glTexImage2D(GL_TEXTURE_2D, 0, (GLint)gl_fmt, w, h, 0, gl_fmt, gl_type, NULL);
-	glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+	if (g_in_frame) {
+		if (g_cur_tex) glBindTexture(GL_TEXTURE_2D, g_cur_tex);
+		else g_cur_tex = gl_id;
+	} else {
+		glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+	}
 
 	uint32_t gen = g_next_gen++;
 	if (gen == 0) gen = g_next_gen++;
@@ -964,10 +1043,10 @@ bool gpu_tex_upload_pixels(gpu_tex_t tex, int w, int h, int fmt, const void *pix
 		if (g_tex_bytes >= s->bytes) g_tex_bytes -= s->bytes;
 		else g_tex_bytes = 0;
 		s->bytes = 0;
-		if (new_bytes <= GPU_TEX_BUDGET_BYTES) {
-			evict_to_budget(GPU_TEX_BUDGET_BYTES - new_bytes, false);
-			if (g_tex_bytes + new_bytes > GPU_TEX_BUDGET_BYTES) {
-				evict_to_budget(GPU_TEX_BUDGET_BYTES - new_bytes, true);
+		if (new_bytes <= g_tex_budget_bytes) {
+			evict_to_budget(g_tex_budget_bytes - new_bytes, false);
+			if (g_tex_bytes + new_bytes > g_tex_budget_bytes) {
+				evict_to_budget(g_tex_budget_bytes - new_bytes, true);
 			}
 		}
 		s = slot_find(tex);
@@ -986,8 +1065,9 @@ bool gpu_tex_upload_pixels(gpu_tex_t tex, int w, int h, int fmt, const void *pix
 		glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
 		glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_align);
 	}
-	glPixelStorei(GL_UNPACK_ALIGNMENT, bpp == 1 ? 1 : (bpp == 2 ? 2 : 4));
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 	glBindTexture(GL_TEXTURE_2D, s->gl_id);
+	if (g_in_frame) g_cur_tex = s->gl_id;
 	if (same_alloc) {
 		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, gl_fmt, gl_type, src);
 	} else {
@@ -1049,8 +1129,9 @@ static bool upload_subrect_impl(gpu_tex_t tex, int dx, int dy, int w, int h, int
 		glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
 		glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_align);
 	}
-	glPixelStorei(GL_UNPACK_ALIGNMENT, bpp == 1 ? 1 : (bpp == 2 ? 2 : 4));
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 	glBindTexture(GL_TEXTURE_2D, s->gl_id);
+	if (g_in_frame) g_cur_tex = s->gl_id;
 	glTexSubImage2D(GL_TEXTURE_2D, 0, dx, dy, w, h, gl_fmt, gl_type, src);
 	if (!g_in_frame) {
 		glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
@@ -1077,6 +1158,15 @@ bool gpu_tex_upload_subrect_noflush(gpu_tex_t tex, int dx, int dy, int w, int h,
 
 bool gpu_tex_valid(gpu_tex_t tex) {
 	return slot_find(tex) != NULL;
+}
+
+bool gpu_tex_get_alloc_info(gpu_tex_t tex, int *w_out, int *h_out, int *fmt_out) {
+	struct tex_slot *s = slot_find(tex);
+	if (!s || !s->gl_id) return false;
+	if (w_out) *w_out = s->w;
+	if (h_out) *h_out = s->h;
+	if (fmt_out) *fmt_out = s->fmt;
+	return true;
 }
 
 void gpu_tex_pin(gpu_tex_t tex, bool pinned) {
@@ -1114,9 +1204,27 @@ size_t gpu_batch_tex_bytes(void) {
 	return g_tex_bytes;
 }
 
+size_t gpu_batch_tex_budget_bytes(void) {
+	return g_tex_budget_bytes;
+}
+
+bool gpu_batch_buffer_age_supported(void) {
+	return g_has_buffer_age;
+}
+
+int gpu_batch_query_buffer_age(void) {
+	if (!g_has_buffer_age) return 0;
+	EGLDisplay dpy = eglGetCurrentDisplay();
+	EGLSurface surf = eglGetCurrentSurface(EGL_DRAW);
+	if (dpy == EGL_NO_DISPLAY || surf == EGL_NO_SURFACE) return 0;
+	EGLint age = 0;
+	if (!eglQuerySurface(dpy, surf, EGL_BUFFER_AGE_EXT, &age) || age < 0) return 0;
+	return (int)age;
+}
+
 static struct batch_vert *alloc_quad(int shader, gpu_tex_t tex, bool is_bgra, bool blend) {
 	if (!g_in_frame) return NULL;
-	if (g_n_quads >= MAX_BATCH_QUADS || g_n_cmds >= MAX_BATCH_CMDS) {
+	if (g_n_quads >= MAX_BATCH_QUADS - 1 || g_n_cmds >= MAX_BATCH_CMDS - 1) {
 		gpu_batch_flush();
 	}
 	bool merge = false;
@@ -1163,6 +1271,41 @@ static inline void set_vert(struct batch_vert *v, float x, float y, float z,
 	v->py = py;
 	v->pz = pz;
 	v->pw = pw;
+}
+
+static inline void set_vert_raw(struct batch_vert *v, float x, float y, float z,
+	float u, float vv, float r, float g, float b, float a,
+	float px, float py, float pz, float pw) {
+	v->x = x;
+	v->y = y;
+	v->z = z;
+	v->u = u;
+	v->v = vv;
+	v->r = r;
+	v->g = g;
+	v->b = b;
+	v->a = a;
+	v->px = px;
+	v->py = py;
+	v->pz = pz;
+	v->pw = pw;
+}
+
+static inline void project_pt(float x, float y, float *sx, float *sy) {
+	if (g_xf_top == 0) {
+		*sx = x;
+		*sy = y;
+		return;
+	}
+	float ox, oy, oz;
+	xf_point(x, y, 0.0f, &ox, &oy, &oz);
+	float w = (float)PERSP_EYE - oz;
+	if (w < 50.0f) w = 50.0f;
+	float s = (float)PERSP_EYE / w;
+	float hx = (float)g_vp_w * 0.5f;
+	float hy = (float)g_vp_h * 0.5f;
+	*sx = hx + (ox - hx) * s;
+	*sy = hy + (oy - hy) * s;
 }
 
 void gpu_batch_rect(double x, double y, double w, double h, uint32_t rgb, float alpha) {
@@ -1360,6 +1503,160 @@ void gpu_batch_avatar_quad(gpu_tex_t tex, double u0, double v0, double u1, doubl
 		cutout_r_norm = (float)(r_n + ring_n);
 	}
 	emit_sprite_quad(tex, u0, v0, u1, v1, x, y, sz, sz, 0xFFFFFFu, alpha, 0.5f, cutout_r_norm);
+}
+
+void gpu_batch_push_quad_3d(gpu_tex_t tex, bool is_glyph, bool is_color, const float xy[8],
+	double u0, double v0, double u1, double v1, uint32_t rgb, float alpha) {
+	if (!xy) return;
+	float ea = cur_alpha(alpha);
+	if (ea <= 0.001f) return;
+
+	float r = 1.0f, g = 1.0f, b = 1.0f;
+	struct batch_vert *v = NULL;
+	float px = 0.0f, pz = 0.0f;
+
+	if (tex == 0) {
+		rgb_to_f(rgb, &r, &g, &b);
+		v = alloc_quad(SH_SDF, 0, false, ea < 0.999f);
+		pz = -1.0f;
+	} else {
+		struct tex_slot *s = slot_find(tex);
+		if (!s || !s->gl_id) return;
+		s->lru_tick = ++g_tex_tick;
+		s->used_frame = g_frame_num;
+		if (is_glyph) {
+			if (!is_color) rgb_to_f(rgb, &r, &g, &b);
+			px = is_color ? 1.0f : 0.0f;
+			v = alloc_quad(SH_GLYPH, tex, false, true);
+		} else {
+			rgb_to_f(rgb, &r, &g, &b);
+			bool is_bgra = (s->fmt == GPU_FMT_BGRA8);
+			bool blend = (ea < 0.999f || s->fmt != GPU_FMT_RGB565);
+			v = alloc_quad(SH_SPRITE, tex, is_bgra, blend);
+		}
+	}
+	if (!v) return;
+
+	float fu0 = (float)u0, fv0 = (float)v0, fu1 = (float)u1, fv1 = (float)v1;
+	float uv[8] = { fu0, fv0, fu1, fv0, fu1, fv1, fu0, fv1 };
+	for (int i = 0; i < 4; i++) {
+		float vpx = (tex && !is_glyph) ? (float)(i == 1 || i == 2 ? 1.0f : 0.0f) : px;
+		float vpy = (tex && !is_glyph) ? (float)(i == 2 || i == 3 ? 1.0f : 0.0f) : 0.0f;
+		set_vert_raw(&v[i], xy[i * 2], xy[i * 2 + 1], 0.0f,
+			uv[i * 2], uv[i * 2 + 1], r, g, b, ea, vpx, vpy, pz, 0.0f);
+	}
+}
+
+void gpu_draw_wp81_circle_button(double cx, double cy, double radius, uint32_t stroke_color, bool pressed) {
+	if (radius <= 0.0) return;
+	if (pressed) {
+		gpu_batch_sdf_circle(cx, cy, radius, 0.0, stroke_color, 1.0f);
+	} else {
+		gpu_batch_sdf_circle(cx, cy, radius, 2.0, stroke_color, 1.0f);
+	}
+}
+
+void gpu_draw_wp81_back_arrow(double cx, double cy, double size, uint32_t color, bool with_circle_ring) {
+	if (size <= 0.0) return;
+	if (with_circle_ring) {
+		gpu_draw_wp81_circle_button(cx, cy, size * 0.85, color, false);
+	}
+	if (wp81_icons_ready()) {
+		wp81_icon_draw(ICON_BACK, cx, cy, size, wp81_rgba(color, 1.0f));
+		return;
+	}
+	double sw = fmax(1.8, size * 0.11);
+	double half_sw = sw * 0.5;
+	double right = cx + size * 0.42;
+	double left = cx - size * 0.38;
+	double tip_x = left;
+	double tip_y = cy;
+	double arm = size * 0.38;
+	double d = M_SQRT1_2;
+	double hs = half_sw * d;
+	double x_outer = tip_x - half_sw * 1.4142135623730951;
+	double x_inner = tip_x + half_sw * 1.4142135623730951;
+	double x_meet = x_inner + half_sw;
+
+	float xy[8];
+	project_pt((float)x_outer, (float)tip_y, &xy[0], &xy[1]);
+	project_pt((float)(tip_x + arm - hs), (float)(tip_y - arm - hs), &xy[2], &xy[3]);
+	project_pt((float)(tip_x + arm + hs), (float)(tip_y - arm + hs), &xy[4], &xy[5]);
+	project_pt((float)x_inner, (float)tip_y, &xy[6], &xy[7]);
+	gpu_batch_push_quad_3d(0, false, false, xy, 0.0, 0.0, 0.0, 0.0, color, 1.0f);
+
+	project_pt((float)x_outer, (float)tip_y, &xy[0], &xy[1]);
+	project_pt((float)x_inner, (float)tip_y, &xy[2], &xy[3]);
+	project_pt((float)(tip_x + arm + hs), (float)(tip_y + arm - hs), &xy[4], &xy[5]);
+	project_pt((float)(tip_x + arm - hs), (float)(tip_y + arm + hs), &xy[6], &xy[7]);
+	gpu_batch_push_quad_3d(0, false, false, xy, 0.0, 0.0, 0.0, 0.0, color, 1.0f);
+
+	if (right > x_inner) {
+		double tx = right < x_meet ? right : x_meet;
+		double dy = tx - x_inner;
+		project_pt((float)x_inner, (float)tip_y, &xy[0], &xy[1]);
+		project_pt((float)tx, (float)(tip_y - dy), &xy[2], &xy[3]);
+		project_pt((float)tx, (float)(tip_y + dy), &xy[4], &xy[5]);
+		xy[6] = xy[4];
+		xy[7] = xy[5];
+		gpu_batch_push_quad_3d(0, false, false, xy, 0.0, 0.0, 0.0, 0.0, color, 1.0f);
+	}
+
+	if (right > x_meet) {
+		project_pt((float)x_meet, (float)(tip_y - half_sw), &xy[0], &xy[1]);
+		project_pt((float)right, (float)(tip_y - half_sw), &xy[2], &xy[3]);
+		project_pt((float)right, (float)(tip_y + half_sw), &xy[4], &xy[5]);
+		project_pt((float)x_meet, (float)(tip_y + half_sw), &xy[6], &xy[7]);
+		gpu_batch_push_quad_3d(0, false, false, xy, 0.0, 0.0, 0.0, 0.0, color, 1.0f);
+	}
+}
+
+void gpu_draw_wp81_settings_gear(double cx, double cy, double radius, uint32_t color, uint32_t ring_color, bool pressed) {
+	if (radius <= 0.0) return;
+	gpu_draw_wp81_circle_button(cx, cy, radius, ring_color, pressed);
+
+	uint32_t cog_color = color;
+	if (pressed) {
+		uint32_t rr = (ring_color >> 16) & 0xFFu;
+		uint32_t gg = (ring_color >> 8) & 0xFFu;
+		uint32_t bb = ring_color & 0xFFu;
+		uint32_t luma = (rr * 299u + gg * 587u + bb * 114u) / 1000u;
+		cog_color = (luma >= 128u) ? 0x000000u : 0xFFFFFFu;
+	}
+
+	if (wp81_icons_ready()) {
+		wp81_icon_draw(ICON_SETTINGS, cx, cy, radius * 1.08, wp81_rgba(cog_color, 1.0f));
+		return;
+	}
+
+	double gr = radius * 0.54;
+	double r_inner = 0.36 * gr;
+	double r_body = 0.72 * gr;
+	double stroke_w = r_body - r_inner;
+	gpu_batch_sdf_circle(cx, cy, r_body, stroke_w, cog_color, 1.0f);
+
+	double r_base = 0.72 * r_body;
+	double r_tip = 1.02 * gr;
+	double hw_base = 0.21 * gr;
+	double hw_tip = 0.14 * gr;
+	for (int i = 0; i < 8; i++) {
+		double ang = (double)i * (M_PI * 0.25);
+		double c = cos(ang);
+		double s = sin(ang);
+		double tx = -s;
+		double ty = c;
+		float xy[8];
+		project_pt((float)(cx + c * r_base - tx * hw_base), (float)(cy + s * r_base - ty * hw_base), &xy[0], &xy[1]);
+		project_pt((float)(cx + c * r_base + tx * hw_base), (float)(cy + s * r_base + ty * hw_base), &xy[2], &xy[3]);
+		project_pt((float)(cx + c * r_tip + tx * hw_tip), (float)(cy + s * r_tip + ty * hw_tip), &xy[4], &xy[5]);
+		project_pt((float)(cx + c * r_tip - tx * hw_tip), (float)(cy + s * r_tip - ty * hw_tip), &xy[6], &xy[7]);
+		gpu_batch_push_quad_3d(0, false, false, xy, 0.0, 0.0, 0.0, 0.0, cog_color, 1.0f);
+	}
+}
+
+void gpu_batch_alpha_quad(gpu_tex_t tex, double u0, double v0, double u1, double v1,
+	double x, double y, double w, double h, uint32_t rgb, float alpha) {
+	gpu_batch_glyph_quad(tex, false, u0, v0, u1, v1, x, y, w, h, rgb, alpha);
 }
 
 void gpu_batch_glyph_quad(gpu_tex_t tex, bool is_color, double u0, double v0, double u1, double v1,

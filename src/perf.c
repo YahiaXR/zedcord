@@ -265,6 +265,17 @@ void perf_frame_end(bool active_motion) {
 	g_perf.total_frames++;
 	if (g_perf.prev_active_motion && active_motion && interval_ms > 20.0 && interval_ms < 250.0) {
 		g_perf.missed_vsync++;
+		static int spike_env = -1;
+		if (spike_env < 0) {
+			const char *se = getenv("ZTD_PERF_SPIKE");
+			spike_env = (se && se[0] && strcmp(se, "0") != 0) ? 1 : 0;
+		}
+		if (spike_env) {
+			fprintf(stderr, "[ZTD_SPIKE] scen=%s f=%d cpu=%.2fms intv=%.2fms up=%d(%.2fms) draws=%d noto=%d gltex=%.1fMB\n",
+				g_perf.scenario_name, g_perf.total_frames, cpu_ms, interval_ms,
+				g_perf.frame_upload_cnt, g_perf.frame_upload_ms, g_perf.frame_draw_calls,
+				g_perf.last_noto_vma, (double)g_perf.gl_tex_bytes / (1024.0 * 1024.0));
+		}
 	}
 	g_perf.prev_active_motion = active_motion;
 	g_perf.total_cairo_cnt += g_perf.frame_cairo_cnt;
@@ -419,7 +430,7 @@ static void auto_end_touch(uint32_t ms) {
 	if (!g_perf.auto_touch_down) return;
 	g_perf.auto_touch_down = false;
 	enum ztd_gpu_page cur = ztd_nav_page();
-	if (cur == GPU_PAGE_CHAT) {
+	if (cur == GPU_PAGE_PIVOT && ui_pivot_active_is_chat()) {
 		ui_chat_touch(2, 99, g_perf.auto_touch_x, g_perf.auto_touch_y, ms);
 	} else if (ui_boards_covers_screen() || ui_boards_is_typing() || g_perf.auto_stage == 3) {
 		ui_boards_touch(2, 99, g_perf.auto_touch_x, g_perf.auto_touch_y, ms);
@@ -466,7 +477,7 @@ void perf_auto_tick(void) {
 
 	if (g_perf.auto_stage == 1) {
 		if (g_perf.auto_sub == 0) {
-			if (cur == GPU_PAGE_CHAT && stage_elapsed >= 700000ULL) {
+			if (cur == GPU_PAGE_PIVOT && ui_pivot_active_is_chat() && stage_elapsed >= 700000ULL) {
 				g_perf.auto_sub = 1;
 				g_perf.auto_stage_us = now;
 				perf_scenario_begin("chat_scroll");
@@ -553,7 +564,7 @@ void perf_auto_tick(void) {
 
 	if (g_perf.auto_stage == 3) {
 		if (g_perf.auto_sub == 0) {
-			if (cur == GPU_PAGE_CHAT && stage_elapsed > 600000ULL) {
+			if (cur == GPU_PAGE_PIVOT && ui_pivot_active_is_chat() && stage_elapsed > 600000ULL) {
 				ui_boards_open_emoji_composer();
 				g_perf.auto_sub = 1;
 				g_perf.auto_stage_us = now;
@@ -603,7 +614,7 @@ void perf_auto_tick(void) {
 	if (g_perf.auto_stage == 4) {
 		static const enum ztd_gpu_page pages[] = {
 			GPU_PAGE_PIVOT, GPU_PAGE_SETTINGS, GPU_PAGE_MENTIONS,
-			GPU_PAGE_GUILD_CHANNELS, GPU_PAGE_CHAT, GPU_PAGE_MEMBERS, GPU_PAGE_PIVOT
+			GPU_PAGE_PIVOT, GPU_PAGE_MEMBERS, GPU_PAGE_PIVOT
 		};
 		if (stage_elapsed >= 2600000ULL) {
 			perf_scenario_end();
@@ -615,14 +626,12 @@ void perf_auto_tick(void) {
 			return;
 		}
 		if (!ztd_nav_in_transition()) {
-			int idx = g_perf.auto_sub % 7;
+			int idx = g_perf.auto_sub % 6;
 			enum ztd_gpu_page target = pages[idx];
-			if (target == GPU_PAGE_GUILD_CHANNELS && g_perf.auto_guild_id[0]) {
-				snprintf(g_app.active_guild_id, sizeof(g_app.active_guild_id), "%s", g_perf.auto_guild_id);
-				snprintf(g_app.active_guild_name, sizeof(g_app.active_guild_name), "%s", g_perf.auto_guild_name);
-				async_snap_set_active_guild(g_perf.auto_guild_id);
+			if (idx == 3 && g_perf.auto_guild_id[0]) {
+				ui_pivot_open_server_pane(g_perf.auto_guild_id, g_perf.auto_guild_name);
 			}
-			ztd_nav_go(target, (idx < 6) ? 1 : -1);
+			ztd_nav_go(target, (idx < 5) ? 1 : -1);
 			g_perf.auto_sub++;
 			g_perf.auto_last_ev_us = now;
 		}
@@ -649,7 +658,9 @@ void perf_auto_tick(void) {
 	if (g_perf.auto_stage == 6) {
 		if (g_perf.auto_sub == 0) {
 			g_perf.auto_sub = 1;
-			media_trim_idle();
+			async_snap_trim_idle();
+			store_trim_idle();
+			media_trim_idle_pool();
 			gpu_text_trim_idle();
 			gpu_batch_trim_idle(GPU_IDLE_TEX_BUDGET_BYTES);
 			malloc_trim(0);
@@ -670,6 +681,235 @@ void perf_auto_tick(void) {
 				(double)mi.hblkhd / (1024.0 * 1024.0),
 				(double)mi.fordblks / (1024.0 * 1024.0),
 				g_perf.last_vma_11m, g_perf.last_noto_vma, g_perf.last_pango_thr);
+			fflush(stderr);
+			const char *sl = getenv("ZTD_PERF_SLOW");
+			if (sl && sl[0] && strcmp(sl, "0") != 0) {
+				if (g_perf.auto_n_chans > 0) {
+					ui_chat_open(g_perf.auto_chans[0], g_perf.auto_titles[0], g_perf.auto_ch_is_dm[0]);
+				}
+				g_perf.auto_stage = 7;
+				g_perf.auto_stage_us = now;
+				g_perf.auto_sub = 0;
+				g_perf.auto_last_ev_us = 0;
+				return;
+			}
+			const char *sk = getenv("ZTD_PERF_SOAK");
+			if (sk && sk[0] && strcmp(sk, "0") != 0) {
+				g_perf.auto_stage = 10;
+				g_perf.auto_stage_us = now;
+				g_perf.auto_sub = 0;
+				g_perf.auto_last_ev_us = 0;
+				return;
+			}
+			g_perf.auto_done = true;
+			zmc_quit();
+		}
+		return;
+	}
+
+	/* Opt-in live slow-swipe benchmark (ZTD_PERF_SLOW=1): real zmc.app->touch pipeline at ~90 dp/s, 3 raw samples/VSync */
+	if (g_perf.auto_stage == 7) {
+		if (g_perf.auto_sub == 0) {
+			if (stage_elapsed >= 600000ULL && zmc.app && zmc.app->touch) {
+				g_perf.auto_sub = 1;
+				g_perf.auto_stage_us = now;
+				g_perf.auto_touch_down = false;
+				perf_scenario_begin("slow_chat_drag");
+			}
+			return;
+		}
+		if (stage_elapsed > 3000000ULL) {
+			if (g_perf.auto_touch_down && zmc.app && zmc.app->touch) {
+				zmc.app->touch(2, 99, g_perf.auto_touch_x, g_perf.auto_touch_y, ms);
+				g_perf.auto_touch_down = false;
+			}
+			perf_scenario_end();
+			ztd_nav_go(GPU_PAGE_PIVOT, -1);
+			g_perf.auto_stage = 8;
+			g_perf.auto_stage_us = now;
+			g_perf.auto_sub = 0;
+			g_perf.auto_last_ev_us = 0;
+			return;
+		}
+		if (zmc.app && zmc.app->touch) {
+			double t_s = (double)stage_elapsed / 1000000.0;
+			/* ~90 dp/s continuous slow vertical drag (reverses at 1.5s to stay inside scroll range) */
+			double y = (t_s < 1.5) ? (h * 0.65 - 90.0 * t_s) : (h * 0.65 - 135.0 + 90.0 * (t_s - 1.5));
+			if (!g_perf.auto_touch_down) {
+				g_perf.auto_touch_down = true;
+				g_perf.auto_touch_x = w * 0.5;
+				g_perf.auto_touch_y = y;
+				zmc.app->touch(0, 99, g_perf.auto_touch_x, y, ms);
+			} else {
+				/* Push 3 raw motion samples per VSync to prove VSync coalescing under real touch dispatch */
+				for (int s = 1; s <= 3; s++) {
+					double sy = g_perf.auto_touch_y + (y - g_perf.auto_touch_y) * ((double)s / 3.0);
+					zmc.app->touch(1, 99, g_perf.auto_touch_x, sy, ms);
+				}
+				g_perf.auto_touch_y = y;
+			}
+		}
+		return;
+	}
+
+	if (g_perf.auto_stage == 8) {
+		if (g_perf.auto_sub == 0) {
+			if (stage_elapsed >= 600000ULL && zmc.app && zmc.app->touch) {
+				g_perf.auto_sub = 1;
+				g_perf.auto_stage_us = now;
+				g_perf.auto_touch_down = false;
+				perf_scenario_begin("slow_pivot_drag");
+			}
+			return;
+		}
+		if (stage_elapsed > 3000000ULL) {
+			if (g_perf.auto_touch_down && zmc.app && zmc.app->touch) {
+				zmc.app->touch(2, 99, g_perf.auto_touch_x, g_perf.auto_touch_y, ms);
+				g_perf.auto_touch_down = false;
+			}
+			perf_scenario_end();
+			const char *sk = getenv("ZTD_PERF_SOAK");
+			if (sk && sk[0] && strcmp(sk, "0") != 0) {
+				g_perf.auto_stage = 10;
+				g_perf.auto_stage_us = now;
+				g_perf.auto_sub = 0;
+				g_perf.auto_last_ev_us = 0;
+				return;
+			}
+			g_perf.auto_done = true;
+			zmc_quit();
+			return;
+		}
+		if (zmc.app && zmc.app->touch) {
+			double t_s = (double)stage_elapsed / 1000000.0;
+			/* ~90 dp/s continuous slow horizontal drag across dual-pane Pivot (proves S1 freeze fix + scissor clipping) */
+			double x = (t_s < 1.5) ? (w * 0.80 - 90.0 * t_s) : (w * 0.80 - 135.0 + 90.0 * (t_s - 1.5));
+			if (!g_perf.auto_touch_down) {
+				g_perf.auto_touch_down = true;
+				g_perf.auto_touch_x = x;
+				g_perf.auto_touch_y = h * 0.50;
+				zmc.app->touch(0, 99, x, g_perf.auto_touch_y, ms);
+			} else {
+				for (int s = 1; s <= 3; s++) {
+					double sx = g_perf.auto_touch_x + (x - g_perf.auto_touch_x) * ((double)s / 3.0);
+					zmc.app->touch(1, 99, sx, g_perf.auto_touch_y, ms);
+				}
+				g_perf.auto_touch_x = x;
+			}
+		}
+		return;
+	}
+
+	/* Opt-in heavy torture & soak suite (ZTD_PERF_SOAK=1) */
+	if (g_perf.auto_stage >= 10) {
+		int fd_cnt = 0;
+		DIR *fdd = opendir("/proc/self/fd");
+		if (fdd) {
+			while (readdir(fdd)) fd_cnt++;
+			closedir(fdd);
+			if (fd_cnt >= 2) fd_cnt -= 2;
+		}
+		if (g_perf.auto_stage == 10) {
+			/* Sticker/GIF/Emoji picker open/scroll/close 30+ cycles */
+			if (g_perf.auto_sub == 0) {
+				size_t rss = 0, anon = 0, pss = 0;
+				g_perf.last_rss_us = 0;
+				perf_sample_rss_kb(&rss, &anon, &pss);
+				fprintf(stderr, "[ZTD_SOAK] start pss=%.1fMB rss=%.1fMB anon=%.1fMB swap=%.1fMB fds=%d\n",
+					(double)pss / 1024.0, (double)rss / 1024.0, (double)anon / 1024.0,
+					(double)g_perf.last_swap_kb / 1024.0, fd_cnt);
+				fflush(stderr);
+				if (g_perf.auto_n_chans > 0) {
+					ui_chat_open(g_perf.auto_chans[0], g_perf.auto_titles[0], g_perf.auto_ch_is_dm[0]);
+				}
+				g_perf.auto_sub = 1;
+				g_perf.auto_last_ev_us = now;
+				return;
+			}
+			if (now - g_perf.auto_last_ev_us < 180000ULL) return;
+			g_perf.auto_last_ev_us = now;
+			int cyc = g_perf.auto_sub - 1;
+			if (cyc >= 32) {
+				ui_boards_back();
+				g_perf.auto_stage = 11;
+				g_perf.auto_stage_us = now;
+				g_perf.auto_sub = 0;
+				return;
+			}
+			int step = cyc % 4;
+			if (step == 0) ui_boards_open_stickers(g_app.active_channel_id, "");
+			else if (step == 1) {
+				ui_boards_touch(0, 99, w * 0.5, h * 0.72, ms);
+				ui_boards_touch(1, 99, w * 0.5, h * 0.42, ms + 40);
+				ui_boards_touch(2, 99, w * 0.5, h * 0.42, ms + 80);
+			} else if (step == 2) ui_boards_open_gifs(g_app.active_channel_id, "");
+			else app_handle_back();
+			g_perf.auto_sub++;
+			return;
+		}
+		if (g_perf.auto_stage == 11) {
+			/* Infinite chat scroll up torture + CopyID + banner clear */
+			if (g_perf.auto_sub == 0) {
+				platform_copy_text("1104052295974539305");
+				ui_chat_clear_banners();
+				fprintf(stderr, "[ZTD_SOAK] mid_pickers pss=%.1fMB rss=%.1fMB fds=%d\n",
+					(double)g_perf.last_pss_kb / 1024.0, (double)g_perf.last_rss_kb / 1024.0, fd_cnt);
+				fflush(stderr);
+				g_perf.auto_sub = 1;
+				g_perf.auto_last_ev_us = now;
+				return;
+			}
+			if (now - g_perf.auto_last_ev_us < 220000ULL) return;
+			g_perf.auto_last_ev_us = now;
+			if (g_perf.auto_sub > 20) {
+				g_perf.auto_stage = 12;
+				g_perf.auto_stage_us = now;
+				g_perf.auto_sub = 0;
+				return;
+			}
+			/* Rapid upward drags to trigger paginated history fetches */
+			ui_chat_touch(0, 99, w * 0.5, h * 0.30, ms);
+			ui_chat_touch(1, 99, w * 0.5, h * 0.72, ms + 30);
+			ui_chat_touch(2, 99, w * 0.5, h * 0.72, ms + 60);
+			g_perf.auto_sub++;
+			return;
+		}
+		if (g_perf.auto_stage == 12) {
+			/* Full-screen media open & swipe-down dismiss 20+ cycles */
+			if (now - g_perf.auto_last_ev_us < 220000ULL) return;
+			g_perf.auto_last_ev_us = now;
+			if (g_perf.auto_sub >= 40) {
+				app_handle_back();
+				g_perf.auto_stage = 13;
+				g_perf.auto_stage_us = now;
+				g_perf.auto_sub = 0;
+				return;
+			}
+			if ((g_perf.auto_sub % 2) == 0) {
+				ui_media_open_image("", "soak_test.png");
+			} else {
+				ui_media_touch(GPU_PAGE_MEDIA, 0, 99, w * 0.5, h * 0.40, ms);
+				ui_media_touch(GPU_PAGE_MEDIA, 1, 99, w * 0.5, h * 0.72, ms + 40);
+				ui_media_touch(GPU_PAGE_MEDIA, 2, 99, w * 0.5, h * 0.78, ms + 80);
+			}
+			g_perf.auto_sub++;
+			return;
+		}
+		if (g_perf.auto_stage == 13) {
+			/* Sustained idle/gateway settle + final leak report */
+			if (stage_elapsed < 10000000ULL) return;
+			async_snap_trim_idle();
+			store_trim_idle();
+			media_trim_idle_pool();
+			gpu_text_trim_idle();
+			gpu_batch_trim_idle(GPU_IDLE_TEX_BUDGET_BYTES);
+			malloc_trim(0);
+			size_t rss = 0, anon = 0, pss = 0;
+			g_perf.last_rss_us = 0;
+			perf_sample_rss_kb(&rss, &anon, &pss);
+			fprintf(stderr, "[ZTD_SOAK] end pss=%.1fMB rss=%.1fMB anon=%.1fMB swap=%.1fMB fds=%d\n",
+				(double)pss / 1024.0, (double)rss / 1024.0, (double)anon / 1024.0,
+				(double)g_perf.last_swap_kb / 1024.0, fd_cnt);
 			fflush(stderr);
 			g_perf.auto_done = true;
 			zmc_quit();

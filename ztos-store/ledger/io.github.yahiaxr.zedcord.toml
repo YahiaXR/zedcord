@@ -1,0 +1,20 @@
+# Official ledger entries in Zerone-Laboratories/ztOS-apprepo are generated
+# by the ztOS Apps Discord bot (/submit-app) after moderator review, NOT via PR.
+# This file is a local staging template only (approved_by = "discord:0").
+
+id = "io.github.yahiaxr.zedcord"
+source = "https://github.com/YahiaXR/zedcord"
+subdir = ""
+name = "ZEDCORD"
+author = "YahiaXR"
+contact = "https://github.com/YahiaXR/zedcord"
+
+[[release]]
+version = "1.0.0"
+commit = "0000000000000000000000000000000000000000"
+submitted_at = "2026-12-27T00:00:00Z"
+thread = ""
+status = "approved"
+approved_by = "discord:0"
+approved_by_name = "TODO: bot-populated on acceptance"
+approved_at = "2026-12-27T00:00:00Z"

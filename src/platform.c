@@ -2,6 +2,7 @@
 #include "ztlivetile.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -9,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -25,7 +27,281 @@ static pthread_mutex_t g_dir_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_dir_cache[8][512];
 static int g_dir_cache_n = 0;
 
-static _Atomic int g_ztos_live_tiles_cached = -1;
+static _Atomic int g_platform_cached = -1;
+
+static bool xdg_base_dir(const char *env_name, const char *fallback_rel, char *out, size_t n) {
+	const char *xdg = getenv(env_name);
+	if (xdg && xdg[0]) {
+		int w = snprintf(out, n, "%s", xdg);
+		return w > 0 && (size_t)w < n;
+	}
+	const char *home = getenv("HOME");
+	const char *base = (home && home[0]) ? home : "/tmp";
+	int w = snprintf(out, n, "%s/%s", base, fallback_rel);
+	return w > 0 && (size_t)w < n;
+}
+
+static bool str_contains_any_ci(const char *hay, const char *const *needles, size_t n) {
+	if (!hay || !hay[0]) return false;
+	for (size_t i = 0; i < n; i++) {
+		if (strcasestr(hay, needles[i]) != NULL) return true;
+	}
+	return false;
+}
+
+static bool file_contains_any_ci(const char *path, const char *const *needles, size_t n) {
+	FILE *f = fopen(path, "r");
+	if (!f) return false;
+	char line[512];
+	bool found = false;
+	while (fgets(line, sizeof(line), f)) {
+		if (str_contains_any_ci(line, needles, n)) {
+			found = true;
+			break;
+		}
+	}
+	fclose(f);
+	return found;
+}
+
+void zedcord_reset_platform_cache(void) {
+	atomic_store_explicit(&g_platform_cached, -1, memory_order_relaxed);
+}
+
+ZedcordPlatformMode zedcord_detect_platform(void) {
+	int cached = atomic_load_explicit(&g_platform_cached, memory_order_relaxed);
+	if (cached >= 0) return (ZedcordPlatformMode)cached;
+
+	ZedcordPlatformMode mode = PLAT_DESKTOP_LINUX;
+	const char *override = getenv("ZEDCORD_PLATFORM");
+	if (override && override[0]) {
+		if (strcasecmp(override, "ztos") == 0) {
+			mode = PLAT_ZTOS;
+			goto done;
+		}
+		if (strcasecmp(override, "mobile") == 0) {
+			mode = PLAT_MOBILE_LINUX;
+			goto done;
+		}
+		if (strcasecmp(override, "desktop") == 0) {
+			mode = PLAT_DESKTOP_LINUX;
+			goto done;
+		}
+	}
+
+	/* Detect ztOS */
+	bool is_ztos = false;
+	if (access("/etc/ztos-release", F_OK) == 0 ||
+	    access("/etc/ztos/target", F_OK) == 0 ||
+	    access("/usr/local/bin/ztmetro", X_OK) == 0) {
+		is_ztos = true;
+	}
+	if (!is_ztos) {
+		const char *rt = getenv("XDG_RUNTIME_DIR");
+		if (rt && rt[0]) {
+			char path[512];
+			int w = snprintf(path, sizeof(path), "%s/ztmetro.ctl", rt);
+			if (w > 0 && (size_t)w < sizeof(path) && access(path, W_OK) == 0) is_ztos = true;
+		}
+	}
+	if (!is_ztos) {
+		const char *home = getenv("HOME");
+		if (home && home[0]) {
+			char path[512];
+			int w = snprintf(path, sizeof(path), "%s/.config/ztmetro/config", home);
+			if (w > 0 && (size_t)w < sizeof(path) && access(path, F_OK) == 0) is_ztos = true;
+		}
+	}
+	if (!is_ztos) {
+		const char *style = getenv("ZTRF_SHELL_STYLE");
+		const char *scale = getenv("ZTMETRO_SCALE");
+		const char *sess = getenv("ZTOS_SESSION");
+		const char *tiles = getenv("ZTOS_LIVE_TILES");
+		if ((style && style[0]) ||
+		    (scale && scale[0]) ||
+		    (sess && sess[0]) ||
+		    (tiles && tiles[0] && strcmp(tiles, "0") != 0)) {
+			is_ztos = true;
+		}
+	}
+	if (is_ztos) {
+		mode = PLAT_ZTOS;
+		goto done;
+	}
+
+	/* Detect Mobile Linux */
+	static const char *const mobile_desktops[] = {
+		"phosh", "plasma-mobile", "plasmamobile", "sxmo", "lomiri"
+	};
+	static const char *const mobile_distros[] = {
+		"postmarketos", "mobian", "ubports", "droidian"
+	};
+	const char *phosh_ver = getenv("PHOSH_VERSION");
+	const char *sxmo_wm = getenv("SXMO_WM");
+	if (str_contains_any_ci(getenv("XDG_CURRENT_DESKTOP"), mobile_desktops, sizeof(mobile_desktops) / sizeof(mobile_desktops[0])) ||
+	    str_contains_any_ci(getenv("DESKTOP_SESSION"), mobile_desktops, sizeof(mobile_desktops) / sizeof(mobile_desktops[0])) ||
+	    (phosh_ver && phosh_ver[0]) ||
+	    (sxmo_wm && sxmo_wm[0]) ||
+	    file_contains_any_ci("/etc/os-release", mobile_distros, sizeof(mobile_distros) / sizeof(mobile_distros[0]))) {
+		mode = PLAT_MOBILE_LINUX;
+		goto done;
+	}
+
+done:
+	atomic_store_explicit(&g_platform_cached, (int)mode, memory_order_relaxed);
+	return mode;
+}
+
+const char *zedcord_platform_label(ZedcordPlatformMode m) {
+	switch (m) {
+	case PLAT_ZTOS: return "ztOS";
+	case PLAT_MOBILE_LINUX: return "Mobile Linux";
+	case PLAT_DESKTOP_LINUX:
+	default: return "Desktop Linux";
+	}
+}
+
+bool zedcord_is_ztos(ZedcordPlatformMode m) {
+	return m == PLAT_ZTOS;
+}
+
+static int copy_file_mode(const char *src, const char *dst, mode_t mode) {
+	int sfd = open(src, O_RDONLY | O_NOFOLLOW);
+	if (sfd < 0) return -1;
+	int dfd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, mode & 0777);
+	if (dfd < 0) {
+		close(sfd);
+		return -1;
+	}
+	uint8_t buf[16384];
+	int rc = 0;
+	for (;;) {
+		ssize_t nr = read(sfd, buf, sizeof(buf));
+		if (nr == 0) break;
+		if (nr < 0) {
+			if (errno == EINTR) continue;
+			rc = -1;
+			break;
+		}
+		ssize_t off = 0;
+		while (off < nr) {
+			ssize_t nw = write(dfd, buf + off, (size_t)(nr - off));
+			if (nw < 0) {
+				if (errno == EINTR) continue;
+				rc = -1;
+				break;
+			}
+			off += nw;
+		}
+		if (rc < 0) break;
+	}
+	if (rc == 0 && fchmod(dfd, mode & 0777) != 0) rc = -1;
+	if (close(dfd) != 0) rc = -1;
+	close(sfd);
+	return rc;
+}
+
+static void remove_tree_rec(const char *path) {
+	struct stat st;
+	if (lstat(path, &st) != 0) return;
+	if (!S_ISDIR(st.st_mode)) {
+		unlink(path);
+		return;
+	}
+	DIR *d = opendir(path);
+	if (d) {
+		struct dirent *ent;
+		while ((ent = readdir(d)) != NULL) {
+			if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+			char child[1024];
+			int w = snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+			if (w > 0 && (size_t)w < sizeof(child)) remove_tree_rec(child);
+		}
+		closedir(d);
+	}
+	rmdir(path);
+}
+
+static int copy_tree_rec(const char *src, const char *dst) {
+	DIR *d = opendir(src);
+	if (!d) return -1;
+	int rc = 0;
+	struct dirent *ent;
+	while ((ent = readdir(d)) != NULL) {
+		if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+		if (strcmp(ent->d_name, "crash.log") == 0) continue;
+		char sc[1024], dc[1024];
+		int sw = snprintf(sc, sizeof(sc), "%s/%s", src, ent->d_name);
+		int dw = snprintf(dc, sizeof(dc), "%s/%s", dst, ent->d_name);
+		if (sw <= 0 || (size_t)sw >= sizeof(sc) || dw <= 0 || (size_t)dw >= sizeof(dc)) {
+			rc = -1;
+			break;
+		}
+		struct stat st;
+		if (lstat(sc, &st) != 0) {
+			rc = -1;
+			break;
+		}
+		if (S_ISDIR(st.st_mode)) {
+			if (mkdir(dc, 0700) != 0) {
+				rc = -1;
+				break;
+			}
+			if (copy_tree_rec(sc, dc) != 0) {
+				rc = -1;
+				break;
+			}
+		} else if (S_ISREG(st.st_mode)) {
+			if (copy_file_mode(sc, dc, st.st_mode) != 0) {
+				rc = -1;
+				break;
+			}
+		}
+		/* Skip symlinks, FIFOs, sockets, and device nodes */
+	}
+	closedir(d);
+	return rc;
+}
+
+static void migrate_one_base(const char *base) {
+	if (!base || !base[0]) return;
+	char src[768], dst[768], tmp[832];
+	int sw = snprintf(src, sizeof(src), "%s/ztdiscord", base);
+	int dw = snprintf(dst, sizeof(dst), "%s/zedcord", base);
+	int tw = snprintf(tmp, sizeof(tmp), "%s/zedcord.migrating.%ld", base, (long)getpid());
+	if (sw <= 0 || (size_t)sw >= sizeof(src) ||
+	    dw <= 0 || (size_t)dw >= sizeof(dst) ||
+	    tw <= 0 || (size_t)tw >= sizeof(tmp)) {
+		return;
+	}
+	struct stat st;
+	if (stat(dst, &st) == 0) return; /* never clobber existing zedcord dir */
+	if (lstat(src, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+	remove_tree_rec(tmp);
+	if (mkdir(tmp, 0700) != 0) return;
+	if (copy_tree_rec(src, tmp) == 0) {
+		if (rename(tmp, dst) != 0) remove_tree_rec(tmp);
+	} else {
+		remove_tree_rec(tmp);
+	}
+}
+
+void zedcord_migrate_legacy_dirs(void) {
+	static const struct {
+		const char *env_name;
+		const char *fallback_rel;
+	} bases[3] = {
+		{ "XDG_CONFIG_HOME", ".config" },
+		{ "XDG_CACHE_HOME", ".cache" },
+		{ "XDG_DATA_HOME", ".local/share" },
+	};
+	for (size_t i = 0; i < 3; i++) {
+		char base[512];
+		if (xdg_base_dir(bases[i].env_name, bases[i].fallback_rel, base, sizeof(base))) {
+			migrate_one_base(base);
+		}
+	}
+}
 
 int platform_ensure_dir(const char *path, unsigned mode) {
 	if (!path || !path[0]) return -1;
@@ -63,20 +339,24 @@ int platform_ensure_dir(const char *path, unsigned mode) {
 }
 
 void platform_config_path(char *out, size_t n) {
-	const char *xdg = getenv("XDG_CONFIG_HOME");
-	const char *home = getenv("HOME");
-	char dir[480];
-	if (xdg && xdg[0]) snprintf(dir, sizeof(dir), "%s/ztdiscord", xdg);
-	else snprintf(dir, sizeof(dir), "%s/.config/ztdiscord", home ? home : "/tmp");
+	char base[440], dir[480];
+	xdg_base_dir("XDG_CONFIG_HOME", ".config", base, sizeof(base));
+	snprintf(dir, sizeof(dir), "%s/zedcord", base);
 	platform_ensure_dir(dir, 0700);
 	snprintf(out, n, "%s/config", dir);
 }
 
 void platform_cache_dir(char *out, size_t n) {
-	const char *xdg = getenv("XDG_CACHE_HOME");
-	const char *home = getenv("HOME");
-	if (xdg && xdg[0]) snprintf(out, n, "%s/ztdiscord", xdg);
-	else snprintf(out, n, "%s/.cache/ztdiscord", home ? home : "/tmp");
+	char base[440];
+	xdg_base_dir("XDG_CACHE_HOME", ".cache", base, sizeof(base));
+	snprintf(out, n, "%s/zedcord", base);
+	platform_ensure_dir(out, 0700);
+}
+
+void platform_data_dir(char *out, size_t n) {
+	char base[440];
+	xdg_base_dir("XDG_DATA_HOME", ".local/share", base, sizeof(base));
+	snprintf(out, n, "%s/zedcord", base);
 	platform_ensure_dir(out, 0700);
 }
 
@@ -100,6 +380,13 @@ void platform_media_dir(char *out, size_t n) {
 	platform_ensure_dir(out, 0700);
 }
 
+void platform_poster_dir(char *out, size_t n) {
+	char dir[440];
+	platform_cache_dir(dir, sizeof(dir));
+	snprintf(out, n, "%s/posters", dir);
+	platform_ensure_dir(out, 0700);
+}
+
 void platform_downloads_dir(char *out, size_t n) {
 	const char *home = getenv("HOME");
 	snprintf(out, n, "%s/Downloads", home && home[0] ? home : "/tmp");
@@ -107,32 +394,16 @@ void platform_downloads_dir(char *out, size_t n) {
 }
 
 bool platform_ztos_live_tiles_enabled(void) {
-	int cached = atomic_load_explicit(&g_ztos_live_tiles_cached, memory_order_relaxed);
-	if (cached >= 0) return cached != 0;
-	bool enabled = false;
+	if (!zedcord_is_ztos(zedcord_detect_platform())) return false;
 	const char *env = getenv("ZTOS_LIVE_TILES");
-	if (env && env[0]) {
-		enabled = strcmp(env, "0") != 0;
-	} else {
-		const char *rt = getenv("XDG_RUNTIME_DIR");
-		const char *home = getenv("HOME");
-		char path[512];
-		if (rt && rt[0]) {
-			snprintf(path, sizeof(path), "%s/ztmetro.ctl", rt);
-			if (access(path, W_OK) == 0) enabled = true;
-		}
-		if (!enabled && home && home[0]) {
-			snprintf(path, sizeof(path), "%s/.config/ztmetro/config", home);
-			if (access(path, F_OK) == 0) enabled = true;
-		}
-	}
-	atomic_store_explicit(&g_ztos_live_tiles_cached, enabled ? 1 : 0, memory_order_relaxed);
-	return enabled;
+	if (env && env[0] && strcmp(env, "0") == 0) return false;
+	return true;
 }
 
 uint32_t platform_parse_accent(const char *val) {
-	if (!val || !val[0]) return 0x5865F2;
+	if (!val || !val[0]) return ZEDCORD_DEFAULT_GREY_ACCENT_RGB;
 	if (val[0] == '#') val++;
+	if (strcasecmp(val, "grey") == 0 || strcasecmp(val, "gray") == 0) return ZEDCORD_DEFAULT_GREY_ACCENT_RGB;
 	if (strcasecmp(val, "blurple") == 0) return 0x5865F2;
 	if (strcasecmp(val, "blue") == 0) return 0x0078D7;
 	if (strcasecmp(val, "cyan") == 0) return 0x1BA1E2;
@@ -145,24 +416,38 @@ uint32_t platform_parse_accent(const char *val) {
 	char *end = NULL;
 	unsigned long v = strtoul(val, &end, 16);
 	if (end && end != val) return (uint32_t)(v & 0xFFFFFFu);
-	return 0x5865F2;
+	return ZEDCORD_DEFAULT_GREY_ACCENT_RGB;
 }
 
 void platform_apply_theme_from_config(const struct ztd_config *cfg) {
-	if (platform_ztos_live_tiles_enabled()) {
+	const char *env_accent = getenv("ZEDCORD_ACCENT");
+	if (!env_accent || !env_accent[0]) env_accent = getenv("ZTDISCORD_ACCENT");
+	const char *env_theme = getenv("ZEDCORD_THEME");
+	if (!env_theme || !env_theme[0]) env_theme = getenv("ZTDISCORD_THEME");
+
+	if (zedcord_is_ztos(zedcord_detect_platform())) {
+		zmc.accent = zmc_config_accent();
 		zmc_config_style();
 		zmc_config_theme();
+		if (env_accent && env_accent[0]) zmc.accent = platform_parse_accent(env_accent);
+		if (env_theme && env_theme[0]) {
+			zmc.theme = (strcasecmp(env_theme, "light") == 0) ? ZMC_THEME_LIGHT : ZMC_THEME_DARK;
+		}
 		return;
 	}
-	const char *env_accent = getenv("ZTDISCORD_ACCENT");
-	const char *env_theme = getenv("ZTDISCORD_THEME");
+
+	zmc.style = ZMC_STYLE_METRO;
 	if (env_accent && env_accent[0]) zmc.accent = platform_parse_accent(env_accent);
 	else if (cfg && cfg->accent[0]) zmc.accent = platform_parse_accent(cfg->accent);
-	else zmc.accent = 0x5865F2;
-	if (env_theme && strcasecmp(env_theme, "light") == 0) zmc.theme = ZMC_THEME_LIGHT;
-	else if (env_theme && strcasecmp(env_theme, "dark") == 0) zmc.theme = ZMC_THEME_DARK;
-	else if (cfg && strcasecmp(cfg->theme, "light") == 0) zmc.theme = ZMC_THEME_LIGHT;
-	else zmc.theme = ZMC_THEME_DARK;
+	else zmc.accent = ZEDCORD_DEFAULT_GREY_ACCENT_RGB;
+
+	if (env_theme && env_theme[0]) {
+		zmc.theme = (strcasecmp(env_theme, "light") == 0) ? ZMC_THEME_LIGHT : ZMC_THEME_DARK;
+	} else if (cfg && strcasecmp(cfg->theme, "light") == 0) {
+		zmc.theme = ZMC_THEME_LIGHT;
+	} else {
+		zmc.theme = ZMC_THEME_DARK;
+	}
 }
 
 static void dbus_send_notification(const char *title, const char *body) {
@@ -183,8 +468,8 @@ static void dbus_send_notification(const char *title, const char *body) {
 		dbus_connection_unref(conn);
 		return;
 	}
-	const char *app_name = "ztDiscord";
-	const char *icon = "ztdiscord";
+	const char *app_name = ZEDCORD_APP_NAME;
+	const char *icon = "zedcord";
 	dbus_uint32_t replaces_id = 0;
 	dbus_int32_t timeout = 4000;
 	DBusMessageIter args, actions, hints;
@@ -206,13 +491,13 @@ static void dbus_send_notification(const char *title, const char *body) {
 }
 
 void platform_notify(const char *title, const char *body, int unread_count) {
-	if (!title) title = "ztDiscord";
+	if (!title) title = ZEDCORD_APP_NAME;
 	if (!body) body = "";
 	if (platform_ztos_live_tiles_enabled()) {
 		char count_buf[16];
 		snprintf(count_buf, sizeof(count_buf), "%d", unread_count > 0 ? unread_count : 0);
 		struct zt_live_tile t = {
-			.title = "Discord",
+			.title = ZEDCORD_APP_NAME,
 			.value = unread_count > 0 ? count_buf : "",
 			.sub = title,
 			.lines = { body, NULL, NULL },
@@ -220,14 +505,14 @@ void platform_notify(const char *title, const char *body, int unread_count) {
 			.count = unread_count,
 			.progress = -1,
 		};
-		zt_live_tile_write("ztdiscord", &t);
+		zt_live_tile_write("zedcord", &t);
 	} else {
 		dbus_send_notification(title, body);
 	}
 }
 
 void platform_clear_live_tile(void) {
-	if (platform_ztos_live_tiles_enabled()) zt_live_tile_clear("ztdiscord");
+	if (platform_ztos_live_tiles_enabled()) zt_live_tile_clear("zedcord");
 }
 
 uint64_t platform_now_us(void) {
@@ -248,36 +533,7 @@ int64_t platform_wall_ms(void) {
 
 void platform_copy_text(const char *text) {
 	if (!text || !text[0]) return;
-	int p[2];
-	if (pipe2(p, O_CLOEXEC) != 0) return;
-	pid_t pid = fork();
-	if (pid < 0) {
-		close(p[0]);
-		close(p[1]);
-		return;
-	}
-	if (pid == 0) {
-		close(p[1]);
-		pid_t grand = fork();
-		if (grand == 0) {
-			dup2(p[0], STDIN_FILENO);
-			close(p[0]);
-			execlp("wl-copy", "wl-copy", (char *)NULL);
-			_exit(127);
-		}
-		close(p[0]);
-		_exit(0);
-	}
-	close(p[0]);
-	size_t len = strlen(text);
-	size_t off = 0;
-	while (off < len) {
-		ssize_t w = write(p[1], text + off, len - off);
-		if (w <= 0) break;
-		off += (size_t)w;
-	}
-	close(p[1]);
-	while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+	(void)zmc_clipboard_set_text(text);
 }
 
 bool platform_b64_encode(const uint8_t *in, size_t len, char *out, size_t out_n) {
@@ -405,6 +661,7 @@ bool config_load(struct ztd_config *cfg) {
 	pthread_mutex_lock(&g_cfg_lock);
 	g_cfg = tmp;
 	pthread_mutex_unlock(&g_cfg_lock);
+	g_app.self_premium_type = tmp.premium_type;
 	if (cfg) *cfg = tmp;
 	return tmp.token[0] != '\0';
 }
@@ -498,5 +755,6 @@ void config_set(const struct ztd_config *cfg) {
 	pthread_mutex_lock(&g_cfg_lock);
 	g_cfg = *cfg;
 	pthread_mutex_unlock(&g_cfg_lock);
+	g_app.self_premium_type = cfg->premium_type;
 	async_config_save_deferred();
 }

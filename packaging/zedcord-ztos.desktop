@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=ZEDCORD
+Comment=Native Metro Discord client
+Exec=/usr/local/bin/zedcord
+Icon=zedcord
+Terminal=false
+Type=Application
+StartupWMClass=ztos.zedcord
+Categories=Network;InstantMessaging;

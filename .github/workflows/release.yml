@@ -1,0 +1,184 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v1.0.0)
+        required: false
+        default: v1.0.0
+
+permissions:
+  contents: read
+
+env:
+  DEV_DEPS: >-
+    build-essential
+    pkg-config
+    patchelf
+    wayland-protocols
+    libwayland-dev
+    libxkbcommon-dev
+    libegl-dev
+    libgles-dev
+    libcairo2-dev
+    libpango1.0-dev
+    libfreetype-dev
+    libharfbuzz-dev
+    libfontconfig-dev
+    libpng-dev
+    libjpeg-dev
+    libcurl4-openssl-dev
+    libjson-c-dev
+    libsqlite3-dev
+    libssl-dev
+    zlib1g-dev
+    libqrencode-dev
+    libdbus-1-dev
+    libwebp-dev
+    libpipewire-0.3-dev
+    libopus-dev
+    libogg-dev
+    libavcodec-dev
+    libavformat-dev
+    libavutil-dev
+    libswscale-dev
+    libswresample-dev
+    python3
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version tag
+        id: meta
+        run: echo "version=${{ github.event.inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $DEV_DEPS
+
+      - name: Build portable Linux x86_64 binary
+        run: make ARCH=x86_64 PORTABLE=1
+
+      - name: Bundle Linux x86_64 tarball
+        run: |
+          chmod +x packaging/bundle-linux.sh
+          ./packaging/bundle-linux.sh \
+            --binary ./zedcord \
+            --version "${{ steps.meta.outputs.version }}" \
+            --arch x86_64 \
+            --out ./dist
+
+      - name: Upload Linux x86_64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zedcord-linux-x86_64
+          path: dist/zedcord-${{ steps.meta.outputs.version }}-linux-x86_64.tar.gz
+
+  build-linux-aarch64:
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version tag
+        id: meta
+        run: echo "version=${{ github.event.inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $DEV_DEPS
+
+      - name: Build portable Linux aarch64 binary
+        run: make ARCH=aarch64 PORTABLE=1
+
+      - name: Bundle Linux aarch64 tarball
+        run: |
+          chmod +x packaging/bundle-linux.sh
+          ./packaging/bundle-linux.sh \
+            --binary ./zedcord \
+            --version "${{ steps.meta.outputs.version }}" \
+            --arch aarch64 \
+            --out ./dist
+
+      - name: Upload Linux aarch64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zedcord-linux-aarch64
+          path: dist/zedcord-${{ steps.meta.outputs.version }}-linux-aarch64.tar.gz
+
+  build-ztos-aarch64:
+    runs-on: ubuntu-22.04-arm
+    container:
+      image: menci/archlinuxarm:base-devel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version tag
+        id: meta
+        run: echo "version=${{ github.event.inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Arch Linux ARM build dependencies
+        run: |
+          pacman -Syu --needed --noconfirm \
+            pkgconf wayland wayland-protocols libxkbcommon libglvnd mesa \
+            cairo pango freetype2 harfbuzz fontconfig libpng libjpeg-turbo \
+            curl json-c sqlite openssl zlib qrencode dbus libwebp pipewire \
+            opus libogg ffmpeg python tar gzip
+
+      - name: Build native ztOS aarch64 binary
+        run: make ARCH=aarch64 CC=cc CXX=c++ SYSROOT=/
+
+      - name: Package lean ztOS aarch64 tarball
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          STAGE="dist/zedcord-${VERSION}-ztos-aarch64"
+          mkdir -p "${STAGE}/bin" "${STAGE}/share/applications" "${STAGE}/share/icons/hicolor/scalable/apps"
+          install -m755 zedcord "${STAGE}/bin/zedcord"
+          install -m644 packaging/zedcord-ztos.desktop "${STAGE}/share/applications/zedcord.desktop"
+          install -m644 packaging/zedcord.svg "${STAGE}/share/icons/hicolor/scalable/apps/zedcord.svg"
+          tar -C dist -czf "dist/zedcord-${VERSION}-ztos-aarch64.tar.gz" "zedcord-${VERSION}-ztos-aarch64"
+
+      - name: Upload ztOS aarch64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zedcord-ztos-aarch64
+          path: dist/zedcord-${{ steps.meta.outputs.version }}-ztos-aarch64.tar.gz
+
+  release:
+    needs:
+      - build-linux-x86_64
+      - build-linux-aarch64
+      - build-ztos-aarch64
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Determine version tag
+        id: meta
+        run: echo "version=${{ github.event.inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: sha256sum *.tar.gz > SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.version }}
+          files: dist/*
+          body: ""
+          generate_release_notes: false

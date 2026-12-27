@@ -77,6 +77,10 @@ struct zmc_app {
 	/* something was typed on the keyboard: one character (UTF-8), "\b" for
 	 * backspace or "\n" for enter; the page is redrawn afterwards */
 	void (*text)(const char *typed);
+	/* optional text-input-v3 preedit composition update (UTF-8, byte offsets) */
+	void (*preedit)(const char *text, int cursor_begin, int cursor_end);
+	/* optional text-input-v3 delete_surrounding_text before_length in bytes */
+	void (*delete_bytes)(uint32_t before_bytes);
 	/* drawn on the GPU over `page` every frame it is in front and at rest,
 	 * after the page itself: moving things that must not redraw the page
 	 * (zmc_gpu_quad, zmc_gpu_rect; zmc_present asks for the next frame) */
@@ -88,6 +92,10 @@ struct zmc_app {
 	bool (*touch)(int phase, int id, double x, double y, uint32_t time);
 	/* the page never scrolls or rubber-bands under a drag */
 	bool fixed;
+	/* the app manages zmc.accent, zmc.style, and zmc.theme before zmc_run() */
+	bool theme_managed;
+	/* optional vertical wheel callback for fixed pages (dy in points, pointer x/y) */
+	void (*wheel)(double dy, double x, double y);
 	/* the overlay may cover the header: draw the cached header before overlay */
 	bool overlay_above_header;
 	/* the window has a new size (zmc.width, zmc.height; turned to landscape or
@@ -265,6 +273,7 @@ void zmc_keyboard(bool show);		/* ask the shell for its keyboard, or to put it a
  * app that draws its own field, e.g. the browser's bottom address bar) sends it
  * by hand while its field is focused. */
 void zmc_osk_box(int bottom);
+bool zmc_clipboard_set_text(const char *txt);
 void zmc_toggle(cairo_t *cr, double x, double y, bool on);
 /* How wide `s` comes out in `font` at `size` points. */
 double zmc_text_width(const char *s, const char *font, double size);

@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -3065,10 +3066,88 @@ static double page_y(double y) {
 	return y < HEADER_H ? y : y + zmc.scroll;
 }
 
+static struct wl_data_device_manager *data_device_mgr;
+static struct wl_data_device *data_device;
+static struct wl_data_source *clip_source;
+static char *clip_text;
+static uint32_t last_input_serial;
+
+static void clip_source_target(void *data, struct wl_data_source *src, const char *mime_type) {
+	(void)data; (void)src; (void)mime_type;
+}
+
+static void clip_source_send(void *data, struct wl_data_source *src, const char *mime_type, int32_t fd) {
+	(void)data; (void)src; (void)mime_type;
+	if (fd < 0) return;
+	if (clip_text && clip_text[0]) {
+		size_t len = strlen(clip_text);
+		size_t off = 0;
+		while (off < len) {
+			ssize_t w = write(fd, clip_text + off, len - off);
+			if (w > 0) {
+				off += (size_t)w;
+			} else if (w < 0 && errno == EINTR) {
+				continue;
+			} else {
+				break;
+			}
+		}
+	}
+	close(fd);
+}
+
+static void clip_source_cancelled(void *data, struct wl_data_source *src) {
+	(void)data;
+	if (src == clip_source) {
+		clip_source = NULL;
+		free(clip_text);
+		clip_text = NULL;
+	}
+	wl_data_source_destroy(src);
+}
+
+static const struct wl_data_source_listener clip_source_listener = {
+	.target = clip_source_target,
+	.send = clip_source_send,
+	.cancelled = clip_source_cancelled,
+};
+
+static void clip_device_maybe_init(void) {
+	if (data_device_mgr && zmc.seat && !data_device) {
+		data_device = wl_data_device_manager_get_data_device(data_device_mgr, zmc.seat);
+	}
+}
+
+bool zmc_clipboard_set_text(const char *txt) {
+	if (!txt || !txt[0]) return false;
+	if (!data_device_mgr || !data_device || !zmc.display) return false;
+	char *dup = strdup(txt);
+	if (!dup) return false;
+	struct wl_data_source *src = wl_data_device_manager_create_data_source(data_device_mgr);
+	if (!src) {
+		free(dup);
+		return false;
+	}
+	if (clip_source) {
+		wl_data_source_destroy(clip_source);
+		clip_source = NULL;
+	}
+	free(clip_text);
+	clip_text = dup;
+	clip_source = src;
+	wl_data_source_add_listener(src, &clip_source_listener, NULL);
+	wl_data_source_offer(src, "text/plain;charset=utf-8");
+	wl_data_source_offer(src, "text/plain");
+	wl_data_device_set_selection(data_device, src, last_input_serial);
+	wl_display_flush(zmc.display);
+	return true;
+}
+
 static int32_t app_touch_id = -1;	/* a finger the app took (zmc_app.touch) */
 
 static void touch_down(void *data, struct wl_touch *touch, uint32_t serial, uint32_t time,
 		struct wl_surface *surface, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+	last_input_serial = serial;
 	if (board_touch_down(id, wl_fixed_to_double(x), wl_fixed_to_double(y))) {
 		return;
 	}
@@ -3372,15 +3451,23 @@ static const char *key_text(uint32_t key, bool shift) {
 static void keyboard_key(void *data, struct wl_keyboard *keyboard, uint32_t serial,
 		uint32_t time, uint32_t key, uint32_t state) {
 	if (state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
+	last_input_serial = serial;
 	if (key == KEY_ESC || key == KEY_BACK) {
 		zmc_back();
 		return;
 	}
+	if (key_state) {
+		xkb_keysym_t sym = xkb_state_key_get_one_sym(key_state, key + 8);
+		if (sym == XKB_KEY_XF86Back) {
+			zmc_back();
+			return;
+		}
+	}
 	char utf8[64];
     const char *typed = NULL;
-    if (zmc.app->text) {
-        if (key == KEY_BACKSPACE || key == KEY_ENTER || !key_state) {
-            typed = key_text(key, key_shift);
+	if (zmc.app->text) {
+        if (key == KEY_BACKSPACE || key == KEY_ENTER || key == KEY_KPENTER || !key_state) {
+            typed = (key == KEY_KPENTER) ? "\n" : key_text(key, key_shift);
         } else {
             int n = xkb_state_key_get_utf8(key_state, key + 8, utf8, sizeof(utf8));
             if (n > 0 && n < (int)sizeof(utf8)) typed = utf8;
@@ -3441,6 +3528,11 @@ static struct zwp_text_input_v3 *text_input;
 static bool osk_wanted;		/* (see zmc_keyboard) */
 static bool ti_active;
 static char ti_pending_commit[256];
+static char ti_pending_preedit[256];
+static int32_t ti_preedit_beg;
+static int32_t ti_preedit_end;
+static bool ti_has_preedit;
+static uint32_t ti_pending_del_bytes;
 static int ti_pending_delete;
 static int output_scale;
 
@@ -3478,6 +3570,11 @@ static void pointer_motion(void *data, struct wl_pointer *wl_pointer, uint32_t t
 
 static void pointer_button(void *data, struct wl_pointer *wl_pointer, uint32_t serial,
 		uint32_t time, uint32_t button, uint32_t state) {
+	last_input_serial = serial;
+	if (button == BTN_BACK) {
+		if (state == WL_POINTER_BUTTON_STATE_PRESSED) zmc_back();
+		return;
+	}
 	if (button != BTN_LEFT) return;
 	ptr_down_time = time;
 	if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
@@ -3492,8 +3589,12 @@ static void pointer_button(void *data, struct wl_pointer *wl_pointer, uint32_t s
 
 static void pointer_axis(void *data, struct wl_pointer *wl_pointer, uint32_t time,
 		uint32_t axis, wl_fixed_t value) {
-	if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL && !zmc.app->fixed) {
-		set_scroll(zmc.scroll + wl_fixed_to_double(value) * 2.5);
+	if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+		if (zmc.app->fixed && zmc.app->wheel) {
+			zmc.app->wheel(wl_fixed_to_double(value) * 3.0, ptr_x, ptr_y);
+		} else if (!zmc.app->fixed) {
+			set_scroll(zmc.scroll + wl_fixed_to_double(value) * 2.5);
+		}
 	}
 }
 
@@ -3538,11 +3639,28 @@ static void ti_enter(void *data, struct zwp_text_input_v3 *ti, struct wl_surface
 static void ti_leave(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *surface) {
 	ti_active = false;
 	ti_pending_commit[0] = '\0';
+	ti_pending_preedit[0] = '\0';
+	ti_preedit_beg = 0;
+	ti_preedit_end = 0;
+	ti_has_preedit = false;
+	ti_pending_del_bytes = 0;
 	ti_pending_delete = 0;
+	if (zmc.app && zmc.app->preedit) {
+		zmc.app->preedit("", 0, 0);
+	}
 }
 
 static void ti_preedit(void *data, struct zwp_text_input_v3 *ti, const char *text,
-		int32_t cursor_begin, int32_t cursor_end) {}
+		int32_t cursor_begin, int32_t cursor_end) {
+	if (text) {
+		snprintf(ti_pending_preedit, sizeof(ti_pending_preedit), "%s", text);
+	} else {
+		ti_pending_preedit[0] = '\0';
+	}
+	ti_preedit_beg = cursor_begin;
+	ti_preedit_end = cursor_end;
+	ti_has_preedit = true;
+}
 
 static void ti_commit(void *data, struct zwp_text_input_v3 *ti, const char *text) {
 	if (text) {
@@ -3552,30 +3670,56 @@ static void ti_commit(void *data, struct zwp_text_input_v3 *ti, const char *text
 
 static void ti_delete(void *data, struct zwp_text_input_v3 *ti,
 		uint32_t before_length, uint32_t after_length) {
+	(void)after_length;
 	if (before_length > 0) {
+		ti_pending_del_bytes += before_length;
 		ti_pending_delete++;
 	}
 }
 
 static void ti_done(void *data, struct zwp_text_input_v3 *ti, uint32_t serial) {
-	if (!zmc.app || !zmc.app->text) {
+	(void)serial; /* Do not drop events on minor compositor serial drift */
+	if (!zmc.app) {
 		ti_pending_commit[0] = '\0';
+		ti_pending_preedit[0] = '\0';
+		ti_has_preedit = false;
+		ti_pending_del_bytes = 0;
 		ti_pending_delete = 0;
 		return;
 	}
 	bool changed = false;
-	while (ti_pending_delete > 0) {
-		zmc.app->text("\b");
-		ti_pending_delete--;
-		changed = true;
+	if (ti_pending_del_bytes > 0) {
+		if (zmc.app->delete_bytes) {
+			zmc.app->delete_bytes(ti_pending_del_bytes);
+			changed = true;
+		} else if (zmc.app->text) {
+			while (ti_pending_delete > 0) {
+				zmc.app->text("\b");
+				ti_pending_delete--;
+				changed = true;
+			}
+		}
+		ti_pending_del_bytes = 0;
+		ti_pending_delete = 0;
 	}
-	if (ti_pending_commit[0]) {
+	if (ti_pending_commit[0] && zmc.app->text) {
 		zmc.app->text(ti_pending_commit);
 		ti_pending_commit[0] = '\0';
 		changed = true;
 	}
+	if (ti_has_preedit) {
+		if (zmc.app->preedit) {
+			zmc.app->preedit(ti_pending_preedit, ti_preedit_beg, ti_preedit_end);
+			changed = true;
+		}
+		ti_pending_preedit[0] = '\0';
+		ti_preedit_beg = 0;
+		ti_preedit_end = 0;
+		ti_has_preedit = false;
+	}
 	if (changed) {
 		zmc_redraw();
+		present();
 	}
 }
 
@@ -3696,7 +3840,7 @@ static void xdg_surface_configure(void *data, struct xdg_surface *xdg_surface, u
 		}
 		/* ZTMETRO_NO_ENTRANCE: the shell brings the window in itself (a
 		 * call's Readerboard swivel): the page is drawn settled at once */
-		if (getenv("ZTMETRO_NO_ENTRANCE")) {
+		if (getenv("ZTMETRO_NO_ENTRANCE") || zmc.page_solid) {
 			zmc.entrance = false;
 			zmc_redraw();
 			return;
@@ -3797,7 +3941,12 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
 	} else if (strcmp(interface, wl_seat_interface.name) == 0) {
 		zmc.seat = wl_registry_bind(registry, name, &wl_seat_interface, version < 5 ? version : 5);
 		wl_seat_add_listener(zmc.seat, &seat_listener, NULL);
+		clip_device_maybe_init();
 		text_input_maybe_init();
+	} else if (strcmp(interface, wl_data_device_manager_interface.name) == 0) {
+		uint32_t v = version < 3 ? version : 3;
+		data_device_mgr = wl_registry_bind(registry, name, &wl_data_device_manager_interface, v);
+		clip_device_maybe_init();
 	} else if (strcmp(interface, zwp_text_input_manager_v3_interface.name) == 0) {
 		text_input_mgr = wl_registry_bind(registry, name, &zwp_text_input_manager_v3_interface, 1);
 		text_input_maybe_init();
@@ -5308,9 +5457,11 @@ int zmc_run(const struct zmc_app *app, int first_page) {
 	signal(SIGCHLD, SIG_DFL);
 	zmc.app = app;
 	zmc.page = first_page;
-	zmc.accent = zmc_config_accent();
-	zmc_config_style();
-	zmc_config_theme();
+	if (!app->theme_managed) {
+		zmc.accent = zmc_config_accent();
+		zmc_config_style();
+		zmc_config_theme();
+	}
 	/* Pixels per point: the shell's scale, rounded up, as it asks of every
 	 * surface. 4 was the S9 (1440 px) for every phone: the J5 (720 px, 1.67)
 	 * drew Settings 1728 px wide, 5.8 times the pixels its panel shows */
@@ -5344,6 +5495,10 @@ int zmc_run(const struct zmc_app *app, int first_page) {
 	xdg_toplevel_set_title(zmc.toplevel, app->title);
 	xdg_toplevel_set_app_id(zmc.toplevel, app->app_id);
 	zmc_trace("toplevel");
+	if (!ztos_session_active() && zmc.width == 360 && zmc.height == 640) {
+		zmc.width = 480;
+		zmc.height = 854;
+	}
 	zmg_init(zmc.display, zmc.surface, zmc.width, zmc.height, zmc.scale);
 	zmc_trace("gpu ready");
 	if (!zmg_ready() && subcompositor && viewporter) {

@@ -1,0 +1,40 @@
+{
+  "arch": "aarch64",
+  "author": "YahiaXR",
+  "built": {
+    "by": "ztOS store (cmake)",
+    "lang": "c"
+  },
+  "categories": [
+    "Network",
+    "InstantMessaging"
+  ],
+  "data_dirs": [],
+  "description": "TODO: USER_DESCRIPTION",
+  "entry": "bin/io.github.yahiaxr.zedcord",
+  "homepage": "https://github.com/YahiaXR/zedcord",
+  "icon": "icon.svg",
+  "id": "io.github.yahiaxr.zedcord",
+  "licence": "GPL-2.0-or-later",
+  "min_ztos": "0.2.1",
+  "name": "ZEDCORD",
+  "permissions": [
+    "network",
+    "audio",
+    "notifications",
+    "files.pictures",
+    "files.documents",
+    "files.downloads"
+  ],
+  "runtime": "native",
+  "sdk": 2,
+  "services": [],
+  "source": {
+    "commit": "0000000000000000000000000000000000000000",
+    "repo": "https://github.com/YahiaXR/zedcord"
+  },
+  "summary": "TODO: USER_DESCRIPTION",
+  "version": "1.0.0",
+  "zexec": 2,
+  "zrnui": "2.0"
+}

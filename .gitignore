@@ -2,6 +2,10 @@ core/*-protocol.c
 core/*-protocol.h
 *.o
 ztdiscord
+zedcord
+build/
+dist/
+.antigravityignore
 *.db
 *.db-wal
 *.db-shm

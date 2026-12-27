@@ -1,4 +1,5 @@
 #include "ztdiscord.h"
+#include "ffmpeg_dyn.h"
 
 #include <errno.h>
 #include <malloc.h>
@@ -11,9 +12,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#include <libavcodec/avcodec.h>
-#include <libavformat/avformat.h>
-#include <libswresample/swresample.h>
 #include <ogg/ogg.h>
 #include <opus/opus.h>
 #include <pipewire/pipewire.h>
@@ -67,12 +65,21 @@ static _Atomic uint64_t g_play_gen = 1;
 static _Atomic bool g_play_active = false;
 static _Atomic bool g_play_done = false;
 static _Atomic size_t g_play_pos = 0;
+static _Atomic int64_t g_play_anchor_ns = 0;
+static _Atomic size_t g_play_anchor_pos = 0;
+static _Atomic size_t g_play_len_atomic = 0;
 static size_t g_play_len = 0;
 static int16_t *g_play_pcm = NULL;
 static pthread_mutex_t g_meta_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_play_msg_id[32];
 static struct pw_thread_loop *g_play_loop = NULL;
 static struct pw_stream *g_play_stream = NULL;
+
+static int64_t audio_mono_ns(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
 
 static _Atomic bool g_rec_active = false;
 static _Atomic size_t g_rec_len = 0;
@@ -154,6 +161,8 @@ static void on_play_process(void *ud) {
 			if (copy < frames) memset(dst + copy, 0, (frames - copy) * sizeof(int16_t));
 			pos += copy;
 			atomic_store_explicit(&g_play_pos, pos, memory_order_release);
+			atomic_store_explicit(&g_play_anchor_pos, pos, memory_order_relaxed);
+			atomic_store_explicit(&g_play_anchor_ns, audio_mono_ns(), memory_order_release);
 			if (pos >= g_play_len) finished = true;
 		} else {
 			memset(dst, 0, frames * sizeof(int16_t));
@@ -200,53 +209,59 @@ static void play_teardown_worker(void) {
 	free(g_play_pcm);
 	g_play_pcm = NULL;
 	g_play_len = 0;
+	atomic_store_explicit(&g_play_len_atomic, 0, memory_order_release);
 	atomic_store_explicit(&g_play_pos, 0, memory_order_release);
+	atomic_store_explicit(&g_play_anchor_pos, 0, memory_order_relaxed);
+	atomic_store_explicit(&g_play_anchor_ns, 0, memory_order_release);
 	if (had_pcm) malloc_trim(0);
 }
 
 static bool decode_audio_to_pcm48k(const char *path, uint64_t gen, int16_t **pcm_out, size_t *len_out) {
+	if (!ztd_ffmpeg_ensure_loaded()) return false;
+	const struct ztd_ffmpeg_api *ff = ztd_ffmpeg_api();
+	if (!ff) return false;
 	AVFormatContext *fmt = NULL;
-	if (avformat_open_input(&fmt, path, NULL, NULL) < 0) return false;
-	if (avformat_find_stream_info(fmt, NULL) < 0) { avformat_close_input(&fmt); return false; }
-	int aidx = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
-	if (aidx < 0) { avformat_close_input(&fmt); return false; }
+	if (ff->avformat_open_input(&fmt, path, NULL, NULL) < 0) return false;
+	if (ff->avformat_find_stream_info(fmt, NULL) < 0) { ff->avformat_close_input(&fmt); return false; }
+	int aidx = ff->av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+	if (aidx < 0) { ff->avformat_close_input(&fmt); return false; }
 	AVStream *st = fmt->streams[aidx];
-	const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
-	if (!codec) { avformat_close_input(&fmt); return false; }
-	AVCodecContext *ctx = avcodec_alloc_context3(codec);
-	if (!ctx) { avformat_close_input(&fmt); return false; }
-	avcodec_parameters_to_context(ctx, st->codecpar);
+	const AVCodec *codec = ff->avcodec_find_decoder(st->codecpar->codec_id);
+	if (!codec) { ff->avformat_close_input(&fmt); return false; }
+	AVCodecContext *ctx = ff->avcodec_alloc_context3(codec);
+	if (!ctx) { ff->avformat_close_input(&fmt); return false; }
+	ff->avcodec_parameters_to_context(ctx, st->codecpar);
 	ctx->thread_count = 1;
-	if (avcodec_open2(ctx, codec, NULL) < 0) {
-		avcodec_free_context(&ctx);
-		avformat_close_input(&fmt);
+	if (ff->avcodec_open2(ctx, codec, NULL) < 0) {
+		ff->avcodec_free_context(&ctx);
+		ff->avformat_close_input(&fmt);
 		return false;
 	}
 	AVChannelLayout out_ch = AV_CHANNEL_LAYOUT_MONO;
 	SwrContext *swr = NULL;
-	swr_alloc_set_opts2(&swr, &out_ch, AV_SAMPLE_FMT_S16, VOICE_RATE,
+	ff->swr_alloc_set_opts2(&swr, &out_ch, AV_SAMPLE_FMT_S16, VOICE_RATE,
 		&ctx->ch_layout, ctx->sample_fmt, ctx->sample_rate, 0, NULL);
-	if (!swr || swr_init(swr) < 0) {
-		if (swr) swr_free(&swr);
-		avcodec_free_context(&ctx);
-		avformat_close_input(&fmt);
+	if (!swr || ff->swr_init(swr) < 0) {
+		if (swr) ff->swr_free(&swr);
+		ff->avcodec_free_context(&ctx);
+		ff->avformat_close_input(&fmt);
 		return false;
 	}
 
 	size_t cap = VOICE_RATE * 5, len = 0;
 	if (cap > MAX_PLAY_SAMPLES) cap = MAX_PLAY_SAMPLES;
 	int16_t *pcm = malloc(cap * sizeof(int16_t));
-	AVPacket *pkt = av_packet_alloc();
-	AVFrame *frm = av_frame_alloc();
+	AVPacket *pkt = ff->av_packet_alloc();
+	AVFrame *frm = ff->av_frame_alloc();
 	bool full = false;
-	while (pcm && !full && av_read_frame(fmt, pkt) >= 0) {
+	while (pcm && !full && ff->av_read_frame(fmt, pkt) >= 0) {
 		if (atomic_load_explicit(&g_play_gen, memory_order_acquire) != gen) {
-			av_packet_unref(pkt);
+			ff->av_packet_unref(pkt);
 			break;
 		}
-		if (pkt->stream_index == aidx && avcodec_send_packet(ctx, pkt) == 0) {
-			while (!full && avcodec_receive_frame(ctx, frm) == 0) {
-				int out_s = swr_get_out_samples(swr, frm->nb_samples);
+		if (pkt->stream_index == aidx && ff->avcodec_send_packet(ctx, pkt) == 0) {
+			while (!full && ff->avcodec_receive_frame(ctx, frm) == 0) {
+				int out_s = ff->swr_get_out_samples(swr, frm->nb_samples);
 				if (out_s <= 0) continue;
 				if (len >= MAX_PLAY_SAMPLES) { full = true; break; }
 				if ((size_t)out_s > MAX_PLAY_SAMPLES - len) out_s = (int)(MAX_PLAY_SAMPLES - len);
@@ -260,17 +275,17 @@ static bool decode_audio_to_pcm48k(const char *path, uint64_t gen, int16_t **pcm
 					cap = ncap;
 				}
 				uint8_t *outp[1] = { (uint8_t *)(pcm + len) };
-				int conv = swr_convert(swr, outp, out_s, (const uint8_t **)frm->data, frm->nb_samples);
+				int conv = ff->swr_convert(swr, outp, out_s, (const uint8_t **)frm->data, frm->nb_samples);
 				if (conv > 0) len += (size_t)conv;
 			}
 		}
-		av_packet_unref(pkt);
+		ff->av_packet_unref(pkt);
 	}
-	av_frame_free(&frm);
-	av_packet_free(&pkt);
-	swr_free(&swr);
-	avcodec_free_context(&ctx);
-	avformat_close_input(&fmt);
+	ff->av_frame_free(&frm);
+	ff->av_packet_free(&pkt);
+	ff->swr_free(&swr);
+	ff->avcodec_free_context(&ctx);
+	ff->avformat_close_input(&fmt);
 
 	if (atomic_load_explicit(&g_play_gen, memory_order_acquire) != gen || !pcm || len == 0) {
 		free(pcm);
@@ -306,7 +321,10 @@ static void play_start_worker(const char *url, const char *msg_id, uint64_t gen)
 	}
 	g_play_pcm = pcm;
 	g_play_len = len;
+	atomic_store_explicit(&g_play_len_atomic, len, memory_order_release);
 	atomic_store_explicit(&g_play_pos, 0, memory_order_release);
+	atomic_store_explicit(&g_play_anchor_pos, 0, memory_order_relaxed);
+	atomic_store_explicit(&g_play_anchor_ns, audio_mono_ns(), memory_order_release);
 	atomic_store_explicit(&g_play_done, false, memory_order_release);
 	pthread_mutex_lock(&g_meta_lock);
 	snprintf(g_play_msg_id, sizeof(g_play_msg_id), "%s", msg_id);
@@ -315,7 +333,7 @@ static void play_start_worker(const char *url, const char *msg_id, uint64_t gen)
 	pw_thread_loop_lock(g_play_loop);
 	g_play_stream = pw_stream_new_simple(
 		pw_thread_loop_get_loop(g_play_loop),
-		"ztDiscord Voice",
+		"ZEDCORD Voice",
 		pw_properties_new(
 			PW_KEY_MEDIA_TYPE, "Audio",
 			PW_KEY_MEDIA_CATEGORY, "Playback",
@@ -367,7 +385,7 @@ static void play_start_worker(const char *url, const char *msg_id, uint64_t gen)
 
 static void on_rec_state_changed(void *ud, enum pw_stream_state old, enum pw_stream_state state, const char *err) {
 	(void)ud;
-	fprintf(stderr, "[ztdiscord:audio] rec state %s -> %s%s%s\n",
+	fprintf(stderr, "[zedcord:audio] rec state %s -> %s%s%s\n",
 		pw_stream_state_as_string(old), pw_stream_state_as_string(state),
 		err ? " err=" : "", err ? err : "");
 }
@@ -576,7 +594,7 @@ static bool rec_start_worker(void) {
 	pw_thread_loop_lock(g_rec_loop);
 	g_rec_stream = pw_stream_new_simple(
 		pw_thread_loop_get_loop(g_rec_loop),
-		"ztDiscord Capture",
+		"ZEDCORD Capture",
 		pw_properties_new(
 			PW_KEY_MEDIA_TYPE, "Audio",
 			PW_KEY_MEDIA_CATEGORY, "Capture",
@@ -652,7 +670,7 @@ static bool encode_ogg_opus_chunks(size_t n_samples, const char *dst_path) {
 		fwrite(og.body, 1, (size_t)og.body_len, f);
 	}
 
-	const char *vendor = "ztDiscord";
+	const char *vendor = ZEDCORD_APP_NAME;
 	uint8_t tags[64];
 	size_t vlen = strlen(vendor);
 	memcpy(tags, "OpusTags", 8);
@@ -887,10 +905,56 @@ bool audio_msg_is_playing(const char *msg_id, double *pos_out, double *dur_out) 
 	bool on = (strcmp(g_play_msg_id, msg_id) == 0);
 	pthread_mutex_unlock(&g_meta_lock);
 	if (on) {
-		if (pos_out) *pos_out = (double)atomic_load_explicit(&g_play_pos, memory_order_relaxed) / VOICE_RATE;
-		if (dur_out) *dur_out = (double)g_play_len / VOICE_RATE;
+		size_t total = atomic_load_explicit(&g_play_len_atomic, memory_order_acquire);
+		double dur_s = (double)total / (double)VOICE_RATE;
+		int64_t anc_ns = atomic_load_explicit(&g_play_anchor_ns, memory_order_acquire);
+		size_t anc_pos = atomic_load_explicit(&g_play_anchor_pos, memory_order_relaxed);
+		double pos_s = (double)anc_pos / (double)VOICE_RATE;
+		if (anc_ns > 0) {
+			int64_t dt_ns = audio_mono_ns() - anc_ns;
+			if (dt_ns > 0) pos_s += (double)dt_ns / 1e9;
+		} else {
+			pos_s = (double)atomic_load_explicit(&g_play_pos, memory_order_relaxed) / (double)VOICE_RATE;
+		}
+		if (pos_s < 0.0) pos_s = 0.0;
+		if (dur_s > 0.0 && pos_s > dur_s) pos_s = dur_s;
+		if (pos_out) *pos_out = pos_s;
+		if (dur_out) *dur_out = dur_s;
 	}
 	return on;
+}
+
+bool audio_msg_seek(const char *msg_id, double frac) {
+	if (!msg_id || !msg_id[0]) return false;
+	if (!atomic_load_explicit(&g_play_active, memory_order_acquire) ||
+	    atomic_load_explicit(&g_play_done, memory_order_acquire)) {
+		return false;
+	}
+	if (frac < 0.0) frac = 0.0;
+	if (frac > 1.0) frac = 1.0;
+
+	pthread_mutex_lock(&g_meta_lock);
+	bool match = (strcmp(g_play_msg_id, msg_id) == 0);
+	size_t total = atomic_load_explicit(&g_play_len_atomic, memory_order_acquire);
+	if (match && total > 0) {
+		size_t target = (size_t)llround(frac * (double)total);
+		if (target > total) target = total;
+		atomic_store_explicit(&g_play_pos, target, memory_order_release);
+		atomic_store_explicit(&g_play_anchor_pos, target, memory_order_relaxed);
+		atomic_store_explicit(&g_play_anchor_ns, audio_mono_ns(), memory_order_release);
+	} else {
+		match = false;
+	}
+	pthread_mutex_unlock(&g_meta_lock);
+	if (match) store_wake_ui();
+	return match;
+}
+
+bool audio_msg_any_playing(void) {
+	bool playing = atomic_load_explicit(&g_play_active, memory_order_acquire) &&
+		!atomic_load_explicit(&g_play_done, memory_order_acquire);
+	bool recording = atomic_load_explicit(&g_rec_active, memory_order_acquire);
+	return playing || recording;
 }
 
 bool audio_msg_rec_start(void) {

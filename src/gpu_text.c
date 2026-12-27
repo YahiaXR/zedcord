@@ -2,6 +2,8 @@
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_OUTLINE_H
+#include FT_SYNTHESIS_H
 #include <malloc.h>
 #include <math.h>
 #include <pango/pangofc-font.h>
@@ -13,12 +15,13 @@
 #include <string.h>
 
 #define MAX_FONT_FACES 128
-#define ATLAS_SIZE 1024
+#define MONO_ATLAS_W 1024
+#define MONO_ATLAS_H 1024
 #define COL_ATLAS_W 1024
 #define COL_ATLAS_H 512
 #define GLYPH_HT_SIZE 4096
 #define GLYPH_HT_MASK (GLYPH_HT_SIZE - 1)
-#define STR_CACHE_SLOTS 128
+#define STR_CACHE_SLOTS 256
 #define EMOJI_CACHE_SLOTS 128
 #define SHAPE_CANON_PX 32.0
 #define MAX_COLOR_GLYPH_PX 96
@@ -37,6 +40,7 @@ struct font_face_entry {
 struct glyph_entry {
 	bool valid;
 	uint8_t is_color;
+	uint8_t style_flags;
 	uint16_t ft_face_id;
 	uint16_t px_size;
 	uint32_t glyph_id;
@@ -76,16 +80,17 @@ static PangoContext *g_ctx = NULL;
 static PangoLayout *g_layout = NULL;
 static PangoFontDescription *g_descs[5];
 static int g_scale = 1;
+static bool g_snap_baseline_y = false;
 
 static struct font_face_entry g_faces[MAX_FONT_FACES];
 static int g_n_faces = 0;
 
 static gpu_tex_t g_mono_tex = 0;
-static int g_mono_cx = 1, g_mono_cy = 1, g_mono_row_h = 0;
+static int g_mono_cx = 2, g_mono_cy = 2, g_mono_row_h = 0;
 static uint32_t g_mono_epoch = 1;
 
 static gpu_tex_t g_col_tex = 0;
-static int g_col_cx = 1, g_col_cy = 1, g_col_row_h = 0;
+static int g_col_cx = 2, g_col_cy = 2, g_col_row_h = 0;
 static uint32_t g_col_epoch = 1;
 
 static struct glyph_entry g_ht[GLYPH_HT_SIZE];
@@ -101,6 +106,7 @@ static uint8_t *g_rast_buf = NULL;
 static size_t g_rast_cap = 0;
 static uint8_t *g_pad_buf = NULL;
 static size_t g_pad_cap = 0;
+static int g_prewarmed_scale = 0;
 
 static const char *font_family_for_id(int font_id) {
 	switch (font_id) {
@@ -135,8 +141,9 @@ static uint64_t fnv1a_str(const char *s, size_t len) {
 	return h;
 }
 
-static uint32_t glyph_hash(uint16_t face_id, uint32_t gid, uint16_t px_size) {
-	uint64_t k = ((uint64_t)face_id << 48) ^ ((uint64_t)px_size << 32) ^ (uint64_t)gid;
+static uint32_t glyph_hash(uint16_t face_id, uint32_t gid, uint16_t px_size, uint8_t style_flags) {
+	uint64_t k = ((uint64_t)face_id << 48) ^ ((uint64_t)px_size << 32) ^
+		((uint64_t)style_flags << 24) ^ (uint64_t)gid;
 	k ^= k >> 33;
 	k *= 0xff51afd7ed558ccdULL;
 	k ^= k >> 33;
@@ -165,12 +172,25 @@ static uint8_t *ensure_pad_buf(size_t need) {
 	return g_pad_buf;
 }
 
+static void clear_atlas_tex(gpu_tex_t tex, int fmt) {
+	if (!tex) return;
+	int aw = (fmt == GPU_FMT_RGBA8) ? COL_ATLAS_W : MONO_ATLAS_W;
+	int ah = (fmt == GPU_FMT_RGBA8) ? COL_ATLAS_H : MONO_ATLAS_H;
+	int bpp = (fmt == GPU_FMT_RGBA8) ? 4 : 1;
+	size_t bytes = (size_t)aw * (size_t)ah * (size_t)bpp;
+	uint8_t *zero_buf = calloc(bytes, 1);
+	if (!zero_buf) return;
+	gpu_tex_upload_pixels(tex, aw, ah, fmt, zero_buf, aw * bpp, true);
+	free(zero_buf);
+}
+
 static bool init_atlas(gpu_tex_t *tex, int fmt) {
-	int aw = (fmt == GPU_FMT_RGBA8) ? COL_ATLAS_W : ATLAS_SIZE;
-	int ah = (fmt == GPU_FMT_RGBA8) ? COL_ATLAS_H : ATLAS_SIZE;
+	int aw = (fmt == GPU_FMT_RGBA8) ? COL_ATLAS_W : MONO_ATLAS_W;
+	int ah = (fmt == GPU_FMT_RGBA8) ? COL_ATLAS_H : MONO_ATLAS_H;
 	gpu_tex_t t = gpu_tex_create(aw, ah, fmt);
 	if (!t) return false;
 	gpu_tex_pin(t, true);
+	clear_atlas_tex(t, fmt);
 	*tex = t;
 	return true;
 }
@@ -193,7 +213,7 @@ static void ht_rebuild_excluding(bool drop_color) {
 	memset(g_ht, 0, sizeof(g_ht));
 	g_ht_used = 0;
 	for (int i = 0; i < n_keep; i++) {
-		uint32_t slot = glyph_hash(keep[i].ft_face_id, keep[i].glyph_id, keep[i].px_size) & GLYPH_HT_MASK;
+		uint32_t slot = glyph_hash(keep[i].ft_face_id, keep[i].glyph_id, keep[i].px_size, keep[i].style_flags) & GLYPH_HT_MASK;
 		while (g_ht[slot].valid) slot = (slot + 1u) & GLYPH_HT_MASK;
 		g_ht[slot] = keep[i];
 		g_ht_used++;
@@ -202,32 +222,36 @@ static void ht_rebuild_excluding(bool drop_color) {
 }
 
 static void reset_mono_atlas(void) {
-	g_mono_cx = 1;
-	g_mono_cy = 1;
+	gpu_batch_flush();
+	g_mono_cx = 2;
+	g_mono_cy = 2;
 	g_mono_row_h = 0;
 	g_mono_epoch++;
+	clear_atlas_tex(g_mono_tex, GPU_FMT_ALPHA8);
 	ht_rebuild_excluding(false);
 }
 
 static void reset_color_atlas(void) {
-	g_col_cx = 1;
-	g_col_cy = 1;
+	gpu_batch_flush();
+	g_col_cx = 2;
+	g_col_cy = 2;
 	g_col_row_h = 0;
 	g_col_epoch++;
+	clear_atlas_tex(g_col_tex, GPU_FMT_RGBA8);
 	ht_rebuild_excluding(true);
 }
 
 static bool shelf_alloc(bool is_color, int bw, int bh, int *ox, int *oy) {
-	int aw = is_color ? COL_ATLAS_W : ATLAS_SIZE;
-	int ah = is_color ? COL_ATLAS_H : ATLAS_SIZE;
+	int aw = is_color ? COL_ATLAS_W : MONO_ATLAS_W;
+	int ah = is_color ? COL_ATLAS_H : MONO_ATLAS_H;
 	if (bw <= 0 || bh <= 0 || bw + 4 > aw || bh + 4 > ah) return false;
 	int *cx = is_color ? &g_col_cx : &g_mono_cx;
 	int *cy = is_color ? &g_col_cy : &g_mono_cy;
 	int *rh = is_color ? &g_col_row_h : &g_mono_row_h;
 
 	if (*cx + bw + 2 > aw) {
-		*cx = 1;
-		*cy += *rh + 2;
+		*cx = 2;
+		*cy += *rh + 4;
 		*rh = 0;
 	}
 	if (*cy + bh + 2 > ah) {
@@ -237,17 +261,17 @@ static bool shelf_alloc(bool is_color, int bw, int bh, int *ox, int *oy) {
 	}
 	*ox = *cx;
 	*oy = *cy;
-	*cx += bw + 2;
+	*cx += bw + 4;
 	if (bh > *rh) *rh = bh;
 	return true;
 }
 
-static struct glyph_entry *ht_find(uint16_t face_id, uint32_t gid, uint16_t px_size) {
-	uint32_t slot = glyph_hash(face_id, gid, px_size) & GLYPH_HT_MASK;
+static struct glyph_entry *ht_find(uint16_t face_id, uint32_t gid, uint16_t px_size, uint8_t style_flags) {
+	uint32_t slot = glyph_hash(face_id, gid, px_size, style_flags) & GLYPH_HT_MASK;
 	for (int i = 0; i < GLYPH_HT_SIZE; i++) {
 		struct glyph_entry *e = &g_ht[slot];
 		if (!e->valid) return NULL;
-		if (e->ft_face_id == face_id && e->glyph_id == gid && e->px_size == px_size) {
+		if (e->ft_face_id == face_id && e->glyph_id == gid && e->px_size == px_size && e->style_flags == style_flags) {
 			uint32_t ep = e->is_color ? g_col_epoch : g_mono_epoch;
 			if (e->epoch == ep) return e;
 		}
@@ -257,11 +281,8 @@ static struct glyph_entry *ht_find(uint16_t face_id, uint32_t gid, uint16_t px_s
 }
 
 static struct glyph_entry *ht_insert(const struct glyph_entry *val) {
-	if (g_ht_used > (GLYPH_HT_SIZE * 3) / 4) {
-		reset_mono_atlas();
-		if (g_col_tex) reset_color_atlas();
-	}
-	uint32_t slot = glyph_hash(val->ft_face_id, val->glyph_id, val->px_size) & GLYPH_HT_MASK;
+	if (g_ht_used >= GLYPH_HT_SIZE - 1) return NULL;
+	uint32_t slot = glyph_hash(val->ft_face_id, val->glyph_id, val->px_size, val->style_flags) & GLYPH_HT_MASK;
 	for (int i = 0; i < GLYPH_HT_SIZE; i++) {
 		struct glyph_entry *e = &g_ht[slot];
 		if (!e->valid) {
@@ -269,7 +290,8 @@ static struct glyph_entry *ht_insert(const struct glyph_entry *val) {
 			g_ht_used++;
 			return e;
 		}
-		if (e->ft_face_id == val->ft_face_id && e->glyph_id == val->glyph_id && e->px_size == val->px_size) {
+		if (e->ft_face_id == val->ft_face_id && e->glyph_id == val->glyph_id &&
+		    e->px_size == val->px_size && e->style_flags == val->style_flags) {
 			*e = *val;
 			return e;
 		}
@@ -351,6 +373,52 @@ static void emoji_cache_clear(void) {
 	}
 }
 
+static const struct glyph_entry *ensure_glyph_styled(uint16_t face_id, uint32_t gid, uint16_t px_size, bool is_color, uint8_t style_flags);
+
+static void prewarm_run_glyphs(const char *txt, int font_id, double size_pt) {
+	struct ztd_shaped_run *run = gpu_text_shape_line(txt, font_id, size_pt, -1.0, false, g_scale);
+	if (!run) return;
+	for (int i = 0; i < run->count; i++) {
+		const struct ztd_glyph_pos *g = &run->glyphs[i];
+		ensure_glyph_styled(g->ft_face_id, g->glyph_id, g->px_size, g->is_color != 0, g->style_flags);
+	}
+	gpu_text_run_free(run);
+}
+
+void gpu_text_prewarm_common(void) {
+	if (g_prewarmed_scale == g_scale && g_mono_tex && g_col_tex) return;
+	pthread_mutex_lock(&g_shape_lock);
+	ensure_shaper_locked();
+	pthread_mutex_unlock(&g_shape_lock);
+	if (!gpu_batch_ready()) return;
+	if (!g_mono_tex) init_atlas(&g_mono_tex, GPU_FMT_ALPHA8);
+	if (!g_col_tex) init_atlas(&g_col_tex, GPU_FMT_RGBA8);
+
+	/* Lean core UI ASCII + common WP8.1 symbols to keep atlas pressure & RSS minimal */
+	static const char *const k_ascii_sym =
+		"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,:@#!?-/()_\xE2\x80\xA2\xC3\x97";
+	static const char *const k_pivot_hdr =
+		"abcdefghijklmnopqrstuvwxyz0123456789 .,:@#!?-/()_";
+
+	static const struct { int font_id; double sz; bool full_ascii; } k_fonts[] = {
+		{ ZTD_FONT_LIGHT,     56.0, false },
+		{ ZTD_FONT_LIGHT,     30.0, false },
+		{ ZTD_FONT_SEMILIGHT, 24.0, true  },
+		{ ZTD_FONT_SEMILIGHT, 19.0, true  },
+		{ ZTD_FONT_REGULAR,   14.5, true  },
+		{ ZTD_FONT_REGULAR,   13.0, true  },
+		{ ZTD_FONT_SEMIBOLD,  12.5, true  },
+		{ ZTD_FONT_SEMIBOLD,  11.5, true  },
+	};
+	for (size_t i = 0; i < sizeof(k_fonts) / sizeof(k_fonts[0]); i++) {
+		const char *txt = (k_fonts[i].full_ascii || g_scale <= 1) ? k_ascii_sym : k_pivot_hdr;
+		prewarm_run_glyphs(txt, k_fonts[i].font_id, k_fonts[i].sz);
+	}
+	/* Map NotoColorEmoji once at startup (single face avoids extra VMA) */
+	prewarm_run_glyphs("\xF0\x9F\x98\x80", ZTD_FONT_REGULAR, 14.5);
+	g_prewarmed_scale = g_scale;
+}
+
 void gpu_text_init(int scale) {
 	g_scale = scale > 0 ? scale : 1;
 	pthread_mutex_lock(&g_shape_lock);
@@ -362,10 +430,7 @@ void gpu_text_init(int scale) {
 	if (!g_col_tex && gpu_batch_ready()) {
 		init_atlas(&g_col_tex, GPU_FMT_RGBA8);
 	}
-	struct ztd_shaped_run *warm = gpu_text_shape_line(
-		"AaBbCc0123456789@#:.!?+-/()[] \xF0\x9F\x98\x80",
-		ZTD_FONT_REGULAR, 14.5, -1.0, false, g_scale);
-	if (warm) gpu_text_run_free(warm);
+	gpu_text_prewarm_common();
 	malloc_trim(0);
 }
 
@@ -373,8 +438,13 @@ void gpu_text_set_scale(int scale) {
 	int ns = scale > 0 ? scale : 1;
 	if (ns == g_scale) return;
 	g_scale = ns;
+	g_prewarmed_scale = 0;
 	str_cache_clear();
 	emoji_cache_clear();
+}
+
+void gpu_text_set_snap_baseline_y(bool enable) {
+	g_snap_baseline_y = enable;
 }
 
 void gpu_text_trim_idle(void) {
@@ -400,11 +470,12 @@ void gpu_text_shutdown(void) {
 		gpu_tex_free(g_col_tex);
 		g_col_tex = 0;
 	}
+	g_prewarmed_scale = 0;
 	memset(g_ht, 0, sizeof(g_ht));
 	g_ht_used = 0;
-	g_mono_cx = g_mono_cy = 1;
+	g_mono_cx = g_mono_cy = 2;
 	g_mono_row_h = 0;
-	g_col_cx = g_col_cy = 1;
+	g_col_cx = g_col_cy = 2;
 	g_col_row_h = 0;
 	free(g_rast_buf);
 	g_rast_buf = NULL;
@@ -443,14 +514,15 @@ void gpu_text_shutdown(void) {
 }
 
 static struct ztd_shaped_run *shape_impl(const char *utf8, int font_id, double size_pt,
-	double width_pt, bool wrapped, bool ellipsize, int scale) {
+	double width_pt, bool wrapped, bool ellipsize, int scale, uint8_t style_flags) {
 	if (!utf8 || !utf8[0]) return NULL;
+	if ((style_flags & ZTD_GLYPH_MONO) != 0) font_id = ZTD_FONT_MONO;
 	if (font_id < 0 || font_id > 4) font_id = ZTD_FONT_REGULAR;
 	int sc = scale > 0 ? scale : (g_scale > 0 ? g_scale : 1);
 	if (size_pt < 4.0) size_pt = 4.0;
 	int px_i = (int)lround(size_pt * (double)sc);
 	if (px_i < 6) px_i = 6;
-	if (px_i > 128) px_i = 128;
+	if (px_i > MAX_MONO_GLYPH_PX) px_i = MAX_MONO_GLYPH_PX;
 	uint16_t px_size = (uint16_t)px_i;
 	double pu_scale = size_pt / (SHAPE_CANON_PX * (double)PANGO_SCALE);
 	double w_to_pu = (SHAPE_CANON_PX / size_pt) * (double)PANGO_SCALE;
@@ -521,7 +593,8 @@ static struct ztd_shaped_run *shape_impl(const char *utf8, int font_id, double s
 					gp->w = is_col ? (float)size_pt : 0.0f;
 					gp->h = is_col ? (float)size_pt : 0.0f;
 					gp->is_color = is_col ? 1u : 0u;
-					gp->_pad[0] = gp->_pad[1] = gp->_pad[2] = 0;
+					gp->style_flags = is_col ? 0u : style_flags;
+					gp->_pad[0] = gp->_pad[1] = 0;
 					if (is_col) has_color = true;
 				}
 				pen_x += gi->geometry.width;
@@ -550,11 +623,15 @@ static struct ztd_shaped_run *shape_impl(const char *utf8, int font_id, double s
 }
 
 struct ztd_shaped_run *gpu_text_shape_wrapped(const char *utf8, int font_id, double size_pt, double wrap_w_pt, int scale) {
-	return shape_impl(utf8, font_id, size_pt, wrap_w_pt, true, false, scale);
+	return shape_impl(utf8, font_id, size_pt, wrap_w_pt, true, false, scale, 0);
+}
+
+struct ztd_shaped_run *gpu_text_shape_styled(const char *utf8, int font_id, double size_pt, double wrap_w_pt, int scale, uint8_t style_flags) {
+	return shape_impl(utf8, font_id, size_pt, wrap_w_pt, true, false, scale, style_flags);
 }
 
 struct ztd_shaped_run *gpu_text_shape_line(const char *utf8, int font_id, double size_pt, double max_w_pt, bool ellipsize, int scale) {
-	return shape_impl(utf8, font_id, size_pt, max_w_pt, false, ellipsize, scale);
+	return shape_impl(utf8, font_id, size_pt, max_w_pt, false, ellipsize, scale, 0);
 }
 
 void gpu_text_run_free(struct ztd_shaped_run *run) {
@@ -588,8 +665,115 @@ double gpu_text_measure_width(const char *utf8, int font_id, double size_pt) {
 	return (double)log_rect.width * pu_scale;
 }
 
-static const struct glyph_entry *ensure_glyph(uint16_t face_id, uint32_t gid, uint16_t px_size, bool is_color) {
-	const struct glyph_entry *cached = ht_find(face_id, gid, px_size);
+double gpu_text_measure_px(const char *utf8, int font_id, double size_pt) {
+	return gpu_text_measure_width(utf8, font_id, size_pt) * (g_scale > 0 ? (double)g_scale : 1.0);
+}
+
+void gpu_text_compute_span_rects(const struct ztd_shaped_run *run, struct text_span_list *spans,
+	const char *utf8, double wrap_w_pt, int font_id, double size_pt) {
+	(void)run;
+	if (!spans) return;
+	free(spans->rects);
+	spans->rects = NULL;
+	spans->n_rects = 0;
+	if (!utf8 || !utf8[0] || !spans->spans || spans->n_spans <= 0) return;
+	if (font_id < 0 || font_id > 4) font_id = ZTD_FONT_REGULAR;
+	if (size_pt < 4.0) size_pt = 4.0;
+	size_t text_len = strlen(utf8);
+	double pu_scale = size_pt / (SHAPE_CANON_PX * (double)PANGO_SCALE);
+	double w_to_pu = (SHAPE_CANON_PX / size_pt) * (double)PANGO_SCALE;
+
+	pthread_mutex_lock(&g_shape_lock);
+	ensure_shaper_locked();
+	if (!g_layout || !g_descs[font_id]) {
+		pthread_mutex_unlock(&g_shape_lock);
+		return;
+	}
+
+	pango_font_description_set_absolute_size(g_descs[font_id], SHAPE_CANON_PX * (double)PANGO_SCALE);
+	pango_layout_set_font_description(g_layout, g_descs[font_id]);
+	pango_layout_set_auto_dir(g_layout, TRUE);
+	pango_layout_set_single_paragraph_mode(g_layout, FALSE);
+	pango_layout_set_wrap(g_layout, PANGO_WRAP_WORD_CHAR);
+	pango_layout_set_ellipsize(g_layout, PANGO_ELLIPSIZE_NONE);
+	pango_layout_set_width(g_layout, wrap_w_pt > 0.0 ? (int)lround(wrap_w_pt * w_to_pu) : -1);
+	pango_layout_set_text(g_layout, utf8, -1);
+
+	struct text_span_rect *rects = NULL;
+	int n_rects = 0;
+	int cap = 0;
+
+	PangoLayoutIter *iter = pango_layout_get_iter(g_layout);
+	if (iter) {
+		do {
+			PangoLayoutLine *line = pango_layout_iter_get_line_readonly(iter);
+			if (!line) continue;
+			int l_start = line->start_index;
+			int l_end = line->start_index + line->length;
+			if (l_end <= l_start) continue;
+			PangoRectangle line_log;
+			pango_layout_iter_get_line_extents(iter, NULL, &line_log);
+			double ly = (double)line_log.y * pu_scale;
+			double lh = (double)line_log.height * pu_scale;
+			if (lh <= 0.001) continue;
+			for (int si = 0; si < spans->n_spans && si <= 65535; si++) {
+				const struct text_span *sp = &spans->spans[si];
+				if (sp->kind == SPAN_TEXT || sp->len_byte == 0) continue;
+				int s_start = (int)sp->start_byte;
+				int s_end = s_start + (int)sp->len_byte;
+				if ((size_t)s_start >= text_len) continue;
+				if ((size_t)s_end > text_len) s_end = (int)text_len;
+				int o_start = s_start > l_start ? s_start : l_start;
+				int o_end = s_end < l_end ? s_end : l_end;
+				if (o_start >= o_end) continue;
+				int *ranges = NULL;
+				int n_ranges = 0;
+				pango_layout_line_get_x_ranges(line, o_start, o_end, &ranges, &n_ranges);
+				for (int ri = 0; ri < n_ranges; ri++) {
+					double x0 = (double)(line_log.x + ranges[ri * 2 + 0]) * pu_scale;
+					double x1 = (double)(line_log.x + ranges[ri * 2 + 1]) * pu_scale;
+					if (x1 < x0) {
+						double tmp = x0;
+						x0 = x1;
+						x1 = tmp;
+					}
+					double rw = x1 - x0;
+					if (rw <= 0.001) continue;
+					if (n_rects >= cap) {
+						int ncap = cap ? cap * 2 : 16;
+						struct text_span_rect *nr = realloc(rects, (size_t)ncap * sizeof(*nr));
+						if (!nr) break;
+						rects = nr;
+						cap = ncap;
+					}
+					struct text_span_rect *rc = &rects[n_rects++];
+					rc->x = (float)x0;
+					rc->y = (float)ly;
+					rc->w = (float)rw;
+					rc->h = (float)lh;
+					rc->span_idx = (uint16_t)si;
+					rc->kind = sp->kind;
+					rc->_pad = 0;
+				}
+				g_free(ranges);
+			}
+		} while (pango_layout_iter_next_line(iter));
+		pango_layout_iter_free(iter);
+	}
+
+	pthread_mutex_unlock(&g_shape_lock);
+	if (n_rects > 0) {
+		spans->rects = rects;
+		spans->n_rects = n_rects;
+	} else {
+		free(rects);
+	}
+}
+
+static const struct glyph_entry *ensure_glyph_styled(uint16_t face_id, uint32_t gid, uint16_t px_size, bool is_color, uint8_t style_flags) {
+	if (is_color) style_flags = 0;
+	style_flags &= (ZTD_GLYPH_BOLD | ZTD_GLYPH_ITALIC | ZTD_GLYPH_MONO);
+	const struct glyph_entry *cached = ht_find(face_id, gid, px_size, style_flags);
 	if (cached) return cached;
 
 	if (is_color) {
@@ -644,6 +828,9 @@ static const struct glyph_entry *ensure_glyph(uint16_t face_id, uint32_t gid, ui
 	}
 
 	FT_Int32 load_flags = is_color ? FT_LOAD_COLOR : FT_LOAD_DEFAULT;
+	if (!is_color && (style_flags & (ZTD_GLYPH_BOLD | ZTD_GLYPH_ITALIC))) {
+		load_flags |= FT_LOAD_NO_BITMAP;
+	}
 	if (FT_Load_Glyph(ft, gid, load_flags) != 0) {
 		if (!is_color || FT_Load_Glyph(ft, gid, FT_LOAD_DEFAULT) != 0) {
 			unlock_ft_face(pfont);
@@ -652,6 +839,21 @@ static const struct glyph_entry *ensure_glyph(uint16_t face_id, uint32_t gid, ui
 		}
 	}
 	FT_GlyphSlot slot = ft->glyph;
+	if (!is_color && slot->format == FT_GLYPH_FORMAT_OUTLINE) {
+		if (style_flags & ZTD_GLYPH_ITALIC) {
+			FT_Matrix shear;
+			shear.xx = 0x10000L;
+			shear.xy = (FT_Fixed)(0.21f * 65536.0f);
+			shear.yx = 0;
+			shear.yy = 0x10000L;
+			FT_Outline_Transform(&slot->outline, &shear);
+		}
+		if (style_flags & ZTD_GLYPH_BOLD) {
+			FT_GlyphSlot_Embolden(slot);
+		}
+	} else if (!is_color && (style_flags & ZTD_GLYPH_BOLD) && slot->format == FT_GLYPH_FORMAT_BITMAP) {
+		FT_GlyphSlot_Embolden(slot);
+	}
 	if (slot->format != FT_GLYPH_FORMAT_BITMAP) {
 		if (FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL) != 0) {
 			unlock_ft_face(pfont);
@@ -669,6 +871,7 @@ static const struct glyph_entry *ensure_glyph(uint16_t face_id, uint32_t gid, ui
 		struct glyph_entry empty = { 0 };
 		empty.valid = true;
 		empty.is_color = is_color ? 1u : 0u;
+		empty.style_flags = style_flags;
 		empty.ft_face_id = face_id;
 		empty.px_size = px_size;
 		empty.glyph_id = gid;
@@ -788,14 +991,23 @@ static const struct glyph_entry *ensure_glyph(uint16_t face_id, uint32_t gid, ui
 
 	if (!ok) return NULL;
 
+	if (g_ht_used > (GLYPH_HT_SIZE * 3) / 4) {
+		if (out_is_color) reset_color_atlas();
+		else reset_mono_atlas();
+		if (g_ht_used > (GLYPH_HT_SIZE * 3) / 4) {
+			if (out_is_color) reset_mono_atlas();
+			else if (g_col_tex) reset_color_atlas();
+		}
+	}
+
 	uint32_t ep_before = out_is_color ? g_col_epoch : g_mono_epoch;
 	int ax = 0, ay = 0;
 	if (!shelf_alloc(out_is_color, out_w, out_h, &ax, &ay)) return NULL;
 	bool did_reset = ((out_is_color ? g_col_epoch : g_mono_epoch) != ep_before);
 
 	gpu_tex_t atlas = out_is_color ? g_col_tex : g_mono_tex;
-	int aw = out_is_color ? COL_ATLAS_W : ATLAS_SIZE;
-	int ah = out_is_color ? COL_ATLAS_H : ATLAS_SIZE;
+	int aw = out_is_color ? COL_ATLAS_W : MONO_ATLAS_W;
+	int ah = out_is_color ? COL_ATLAS_H : MONO_ATLAS_H;
 	int fmt = out_is_color ? GPU_FMT_RGBA8 : GPU_FMT_ALPHA8;
 	int bpp = out_is_color ? 4 : 1;
 	int pw = out_w + 2;
@@ -824,19 +1036,30 @@ static const struct glyph_entry *ensure_glyph(uint16_t face_id, uint32_t gid, ui
 	struct glyph_entry entry;
 	entry.valid = true;
 	entry.is_color = out_is_color ? 1u : 0u;
+	entry.style_flags = style_flags;
 	entry.ft_face_id = face_id;
 	entry.px_size = px_size;
 	entry.glyph_id = gid;
 	entry.epoch = out_is_color ? g_col_epoch : g_mono_epoch;
-	entry.u0 = (float)ax / (float)aw;
-	entry.v0 = (float)ay / (float)ah;
-	entry.u1 = (float)(ax + out_w) / (float)aw;
-	entry.v1 = (float)(ay + out_h) / (float)ah;
+	float fx0 = (float)ax + 0.5f;
+	float fy0 = (float)ay + 0.5f;
+	float fx1 = (float)(ax + (out_w > 1 ? out_w : 1)) - 0.5f;
+	float fy1 = (float)(ay + (out_h > 1 ? out_h : 1)) - 0.5f;
+	if (fx1 < fx0) fx1 = fx0;
+	if (fy1 < fy0) fy1 = fy0;
+	entry.u0 = fx0 / (float)aw;
+	entry.v0 = fy0 / (float)ah;
+	entry.u1 = fx1 / (float)aw;
+	entry.v1 = fy1 / (float)ah;
 	entry.bx = bx;
 	entry.by = by;
 	entry.bw = (float)out_w;
 	entry.bh = (float)out_h;
 	return ht_insert(&entry);
+}
+
+static const struct glyph_entry *ensure_glyph(uint16_t face_id, uint32_t gid, uint16_t px_size, bool is_color) {
+	return ensure_glyph_styled(face_id, gid, px_size, is_color, 0);
 }
 
 static void draw_pass(const struct ztd_shaped_run *run, double x, double y,
@@ -845,7 +1068,7 @@ static void draw_pass(const struct ztd_shaped_run *run, double x, double y,
 	for (int i = 0; i < run->count; i++) {
 		const struct ztd_glyph_pos *g = &run->glyphs[i];
 		if ((g->is_color != 0) != color_pass) continue;
-		const struct glyph_entry *e = ensure_glyph(g->ft_face_id, g->glyph_id, g->px_size, color_pass);
+		const struct glyph_entry *e = ensure_glyph_styled(g->ft_face_id, g->glyph_id, g->px_size, color_pass, g->style_flags);
 		if (!e || e->bw <= 0.0f || e->bh <= 0.0f) continue;
 		gpu_tex_t atlas = color_pass ? g_col_tex : g_mono_tex;
 		double gx = x + (double)g->x + (double)e->bx / (double)inv_scale;
@@ -859,6 +1082,10 @@ static void draw_pass(const struct ztd_shaped_run *run, double x, double y,
 void gpu_text_draw_run_pass(const struct ztd_shaped_run *run, double x, double y,
 	uint32_t rgb, float alpha, int pass_filter) {
 	if (!run || run->count <= 0 || alpha <= 0.001f) return;
+	if (g_snap_baseline_y) {
+		double sc = g_scale > 0 ? (double)g_scale : 1.0;
+		y = floor(y * sc + 0.5) / sc;
+	}
 	if (pass_filter == 0) {
 		draw_pass(run, x, y, rgb, alpha, false);
 	} else if (pass_filter == 1) {
@@ -871,6 +1098,168 @@ void gpu_text_draw_run_pass(const struct ztd_shaped_run *run, double x, double y
 
 void gpu_text_draw_run(const struct ztd_shaped_run *run, double x, double y, uint32_t rgb, float alpha) {
 	gpu_text_draw_run_pass(run, x, y, rgb, alpha, -1);
+}
+
+static bool is_mention_span_kind(uint8_t kind) {
+	return kind == SPAN_MENTION_EVERYONE ||
+	       kind == SPAN_MENTION_HERE ||
+	       kind == SPAN_MENTION_USER ||
+	       kind == SPAN_MENTION_ROLE ||
+	       kind == SPAN_MENTION_CHANNEL;
+}
+
+static bool is_url_span_kind(uint8_t kind) {
+	return kind == SPAN_URL || kind == SPAN_MASKED_URL;
+}
+
+void gpu_text_draw_spanned_ex(const struct ztd_shaped_run *run, const struct text_span_list *spans,
+	double x, double y, uint32_t base_rgb, uint32_t accent_rgb, bool outgoing_bubble,
+	uint32_t revealed_spoiler_mask, float alpha) {
+	if (!run || run->count <= 0 || alpha <= 0.001f) return;
+	if (!spans || !spans->spans || spans->n_spans <= 0 || !spans->rects || spans->n_rects <= 0) {
+		gpu_text_draw_run(run, x, y, base_rgb, alpha);
+		return;
+	}
+	if (g_snap_baseline_y) {
+		double sc = g_scale > 0 ? (double)g_scale : 1.0;
+		y = floor(y * sc + 0.5) / sc;
+	}
+
+	/* Background pills: mentions, inline code, timestamps, revealed spoilers */
+	for (int i = 0; i < spans->n_rects; i++) {
+		const struct text_span_rect *rc = &spans->rects[i];
+		const struct text_span *sp = ((int)rc->span_idx < spans->n_spans) ? &spans->spans[rc->span_idx] : NULL;
+		if (is_mention_span_kind(rc->kind)) {
+			uint32_t pill_rgb;
+			float pill_alpha;
+			if (outgoing_bubble) {
+				pill_rgb = 0xFFFFFFu;
+				pill_alpha = 0.24f * alpha;
+			} else if (sp && sp->has_color) {
+				pill_rgb = sp->color_rgb;
+				pill_alpha = 0.22f * alpha;
+			} else {
+				pill_rgb = accent_rgb;
+				pill_alpha = 0.25f * alpha;
+			}
+			gpu_batch_sdf_rect(x + (double)rc->x, y + (double)rc->y,
+				(double)rc->w, (double)rc->h, 3.0, 0.0, pill_rgb, pill_alpha);
+		} else if (rc->kind == SPAN_CODE_INLINE || (sp && (sp->style_mask & MD_STYLE_CODE))) {
+			uint32_t pill_rgb = outgoing_bubble ? 0x000000u : 0x202225u;
+			float pill_alpha = outgoing_bubble ? (0.28f * alpha) : (0.72f * alpha);
+			gpu_batch_sdf_rect(x + (double)rc->x - 1.5, y + (double)rc->y,
+				(double)rc->w + 3.0, (double)rc->h, 3.0, 0.0, pill_rgb, pill_alpha);
+		} else if (rc->kind == SPAN_TIMESTAMP) {
+			uint32_t pill_rgb = outgoing_bubble ? 0xFFFFFFu : 0x4F545Cu;
+			float pill_alpha = outgoing_bubble ? (0.22f * alpha) : (0.48f * alpha);
+			gpu_batch_sdf_rect(x + (double)rc->x - 1.5, y + (double)rc->y,
+				(double)rc->w + 3.0, (double)rc->h, 3.0, 0.0, pill_rgb, pill_alpha);
+		} else if (rc->kind == SPAN_SPOILER || (sp && (sp->style_mask & MD_STYLE_SPOILER))) {
+			uint8_t sidx = sp ? sp->spoiler_idx : 0;
+			bool revealed = (sidx < 32) && ((revealed_spoiler_mask & (1u << sidx)) != 0);
+			if (revealed) {
+				uint32_t tint = outgoing_bubble ? 0xFFFFFFu : 0x40444Bu;
+				gpu_batch_sdf_rect(x + (double)rc->x, y + (double)rc->y,
+					(double)rc->w, (double)rc->h, 2.5, 0.0, tint, 0.30f * alpha);
+			}
+		}
+	}
+
+	float inv_scale = (float)(run->scale > 0 ? run->scale : (g_scale > 0 ? g_scale : 1));
+	int passes = run->has_color ? 2 : 1;
+	for (int p = 0; p < passes; p++) {
+		bool color_pass = (p != 0);
+		gpu_tex_t atlas = color_pass ? g_col_tex : g_mono_tex;
+		for (int i = 0; i < run->count; i++) {
+			const struct ztd_glyph_pos *g = &run->glyphs[i];
+			if ((g->is_color != 0) != color_pass) continue;
+
+			/* Probe nominal glyph bbox to match overlapping spans */
+			const struct glyph_entry *e0 = ensure_glyph_styled(g->ft_face_id, g->glyph_id, g->px_size, color_pass, g->style_flags);
+			if (!e0 || e0->bw <= 0.0f || e0->bh <= 0.0f) continue;
+			double gx0 = (double)g->x + (double)e0->bx / (double)inv_scale;
+			double gy0 = (double)g->y - (double)e0->by / (double)inv_scale;
+			double gw0 = (double)e0->bw / (double)inv_scale;
+			double gh0 = (double)e0->bh / (double)inv_scale;
+			double gcx = gx0 + gw0 * 0.5;
+			double gcy = gy0 + gh0 * 0.5;
+
+			uint32_t col = base_rgb;
+			uint8_t extra_style = g->style_flags;
+			bool hidden_spoiler = false;
+			for (int ri = 0; ri < spans->n_rects; ri++) {
+				const struct text_span_rect *rc = &spans->rects[ri];
+				if (gcx >= (double)rc->x && gcx <= (double)(rc->x + rc->w) &&
+				    gcy >= (double)rc->y && gcy <= (double)(rc->y + rc->h)) {
+					const struct text_span *sp = ((int)rc->span_idx < spans->n_spans) ? &spans->spans[rc->span_idx] : NULL;
+					if (sp) {
+						if (sp->style_mask & MD_STYLE_BOLD) extra_style |= ZTD_GLYPH_BOLD;
+						if (sp->style_mask & MD_STYLE_ITALIC) extra_style |= ZTD_GLYPH_ITALIC;
+						if (sp->style_mask & MD_STYLE_CODE) extra_style |= ZTD_GLYPH_MONO;
+						if ((rc->kind == SPAN_SPOILER || (sp->style_mask & MD_STYLE_SPOILER)) &&
+						    (sp->spoiler_idx >= 32 || (revealed_spoiler_mask & (1u << sp->spoiler_idx)) == 0)) {
+							hidden_spoiler = true;
+						}
+					} else if (rc->kind == SPAN_SPOILER && (revealed_spoiler_mask & 1u) == 0) {
+						hidden_spoiler = true;
+					}
+					if (outgoing_bubble) {
+						col = 0xFFFFFFu;
+					} else if (is_url_span_kind(rc->kind)) {
+						col = accent_rgb;
+					} else if (is_mention_span_kind(rc->kind)) {
+						col = (sp && sp->has_color) ? sp->color_rgb : accent_rgb;
+					}
+				}
+			}
+			if (hidden_spoiler) continue;
+
+			const struct glyph_entry *e = (extra_style != g->style_flags && !color_pass)
+				? ensure_glyph_styled(g->ft_face_id, g->glyph_id, g->px_size, color_pass, extra_style)
+				: e0;
+			if (!e || e->bw <= 0.0f || e->bh <= 0.0f) continue;
+			if (!atlas) atlas = color_pass ? g_col_tex : g_mono_tex;
+			double gx_local = (double)g->x + (double)e->bx / (double)inv_scale;
+			double gy_local = (double)g->y - (double)e->by / (double)inv_scale;
+			double gw = (double)e->bw / (double)inv_scale;
+			double gh = (double)e->bh / (double)inv_scale;
+			gpu_batch_glyph_quad(atlas, color_pass, e->u0, e->v0, e->u1, e->v1,
+				x + gx_local, y + gy_local, gw, gh, col, alpha);
+		}
+	}
+
+	/* Foreground decorations: underline, strikethrough, link underline, unrevealed spoiler blackout */
+	uint32_t link_col = outgoing_bubble ? 0xFFFFFFu : accent_rgb;
+	for (int i = 0; i < spans->n_rects; i++) {
+		const struct text_span_rect *rc = &spans->rects[i];
+		const struct text_span *sp = ((int)rc->span_idx < spans->n_spans) ? &spans->spans[rc->span_idx] : NULL;
+		if (is_url_span_kind(rc->kind)) {
+			gpu_batch_rect(x + (double)rc->x, y + (double)rc->y + (double)rc->h - 1.0,
+				(double)rc->w, 1.0, link_col, alpha * 0.90f);
+		}
+		if (sp && (sp->style_mask & MD_STYLE_UNDERLINE)) {
+			gpu_batch_rect(x + (double)rc->x, y + (double)rc->y + (double)rc->h - 1.0,
+				(double)rc->w, 1.0, outgoing_bubble ? 0xFFFFFFu : base_rgb, alpha * 0.90f);
+		}
+		if (sp && (sp->style_mask & MD_STYLE_STRIKE)) {
+			gpu_batch_rect(x + (double)rc->x, y + (double)rc->y + (double)rc->h * 0.52,
+				(double)rc->w, 1.1, outgoing_bubble ? 0xFFFFFFu : base_rgb, alpha * 0.85f);
+		}
+		if (rc->kind == SPAN_SPOILER || (sp && (sp->style_mask & MD_STYLE_SPOILER))) {
+			uint8_t sidx = sp ? sp->spoiler_idx : 0;
+			bool revealed = (sidx < 32) && ((revealed_spoiler_mask & (1u << sidx)) != 0);
+			if (!revealed) {
+				uint32_t box_rgb = outgoing_bubble ? 0x111111u : 0x202225u;
+				gpu_batch_sdf_rect(x + (double)rc->x, y + (double)rc->y,
+					(double)rc->w, (double)rc->h, 2.5, 0.0, box_rgb, alpha);
+			}
+		}
+	}
+}
+
+void gpu_text_draw_spanned_runs(const struct ztd_shaped_run *run, const struct text_span_list *spans,
+	double x, double y, uint32_t base_rgb, uint32_t accent_rgb, bool outgoing_bubble, float alpha) {
+	gpu_text_draw_spanned_ex(run, spans, x, y, base_rgb, accent_rgb, outgoing_bubble, 0u, alpha);
 }
 
 static const struct ztd_shaped_run *str_cache_get(const char *utf8, int font_id, double size_pt,
@@ -904,7 +1293,7 @@ static const struct ztd_shaped_run *str_cache_get(const char *utf8, int font_id,
 		}
 	}
 
-	struct ztd_shaped_run *run = shape_impl(utf8, font_id, size_pt, width_pt, wrapped, ellipsize, sc);
+	struct ztd_shaped_run *run = shape_impl(utf8, font_id, size_pt, width_pt, wrapped, ellipsize, sc, 0);
 	if (!run) return NULL;
 	char *copy = malloc(len + 1);
 	if (!copy) {
@@ -981,7 +1370,7 @@ void gpu_text_draw_emoji(const char *utf8, double cx, double cy, double size_pt,
 	}
 
 	if (!run) {
-		struct ztd_shaped_run *nr = shape_impl(utf8, ZTD_FONT_REGULAR, size_pt, -1.0, false, false, sc);
+		struct ztd_shaped_run *nr = shape_impl(utf8, ZTD_FONT_REGULAR, size_pt, -1.0, false, false, sc, 0);
 		if (!nr) return;
 		char *copy = malloc(len + 1);
 		if (!copy) {
@@ -1033,4 +1422,41 @@ void gpu_text_draw_emoji(const char *utf8, double cx, double cy, double size_pt,
 	double ox = cx - (min_x + max_x) * 0.5;
 	double oy = cy - (min_y + max_y) * 0.5;
 	gpu_text_draw_run(run, ox, oy, 0xFFFFFFu, alpha);
+}
+
+void gpu_text_draw_at_glyph_centered(double cx, double cy, double size_pt, uint32_t rgb, float alpha) {
+	if (alpha <= 0.001f) return;
+	static const int fonts[2] = { ZTD_FONT_LIGHT, ZTD_FONT_SEMILIGHT };
+	int sc = g_scale > 0 ? g_scale : 1;
+	for (int f = 0; f < 2; f++) {
+		const struct ztd_shaped_run *run = str_cache_get("@", fonts[f], size_pt, -1.0, false, false);
+		if (!run || run->count <= 0) continue;
+		float inv_scale = (float)(run->scale > 0 ? run->scale : sc);
+		bool have_box = false;
+		double min_x = 0.0, min_y = 0.0, max_x = 0.0, max_y = 0.0;
+		for (int i = 0; i < run->count; i++) {
+			const struct ztd_glyph_pos *g = &run->glyphs[i];
+			bool col = (g->is_color != 0);
+			const struct glyph_entry *e = ensure_glyph(g->ft_face_id, g->glyph_id, g->px_size, col);
+			if (!e || e->bw <= 0.0f || e->bh <= 0.0f) continue;
+			double gx0 = (double)g->x + (double)e->bx / (double)inv_scale;
+			double gy0 = (double)g->y - (double)e->by / (double)inv_scale;
+			double gx1 = gx0 + (double)e->bw / (double)inv_scale;
+			double gy1 = gy0 + (double)e->bh / (double)inv_scale;
+			if (!have_box) {
+				min_x = gx0; min_y = gy0; max_x = gx1; max_y = gy1;
+				have_box = true;
+			} else {
+				if (gx0 < min_x) min_x = gx0;
+				if (gy0 < min_y) min_y = gy0;
+				if (gx1 > max_x) max_x = gx1;
+				if (gy1 > max_y) max_y = gy1;
+			}
+		}
+		if (!have_box) continue;
+		double ox = cx - (min_x + max_x) * 0.5;
+		double oy = cy - (min_y + max_y) * 0.5;
+		gpu_text_draw_run(run, ox, oy, rgb, alpha);
+		return;
+	}
 }

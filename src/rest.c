@@ -3,6 +3,7 @@
 #include <ctype.h>
 #include <malloc.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +15,8 @@
 
 #define MAX_RL_BUCKETS 48
 #define MAX_CH_STATES 64
+#define MAX_PROFILE_CACHE 16
+#define PROFILE_CACHE_TTL_MS (5ULL * 60ULL * 1000ULL)
 #define REST_WORKERS 2
 #define REST_QUEUE_CAP 64
 #define API_BASE "https://discord.com/api/v10"
@@ -60,11 +63,21 @@ enum rest_job_kind {
 	RJ_GUILD_CHANNELS,
 	RJ_FORUM_THREADS,
 	RJ_MESSAGES,
+	RJ_MESSAGES_BEFORE,
 	RJ_SEND,
 	RJ_EDIT,
 	RJ_DELETE,
 	RJ_STICKER,
 	RJ_REACTION,
+	RJ_STICKER_REFRESH,
+	RJ_FRECENCY,
+	RJ_USER_PROFILE,
+	RJ_HYDRATE_DMS,
+	RJ_INVITE_FETCH,
+	RJ_INVITE_ACCEPT,
+	RJ_MENTIONS_FETCH,
+	RJ_PIN_MSG,
+	RJ_OPEN_DM,
 };
 
 struct rest_job {
@@ -81,6 +94,18 @@ struct rest_job {
 static pthread_mutex_t g_cs_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct ch_state_entry g_ch_states[MAX_CH_STATES];
 static int g_n_ch_states = 0;
+
+struct ch_history_entry {
+	char id[32];
+	bool loading;
+	bool reached_start;
+	uint64_t retry_after_ms;
+	uint64_t last_used;
+};
+
+static pthread_mutex_t g_hist_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct ch_history_entry g_hist_states[MAX_CH_STATES];
+static int g_n_hist_states = 0;
 
 static pthread_mutex_t g_rl_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct rl_route g_routes[MAX_RL_BUCKETS];
@@ -105,6 +130,47 @@ static struct rest_job g_active[REST_WORKERS];
 static pthread_t g_workers[REST_WORKERS];
 static bool g_pool_started = false;
 static bool g_pool_stop = false;
+static _Atomic bool g_stop_flag = false;
+
+static _Atomic(struct ztd_sticker_snap *) g_sticker_snap = NULL;
+static _Atomic int g_sticker_in_acq = 0;
+static pthread_mutex_t g_sticker_pub_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static _Atomic(struct ztd_fav_gifs_snap *) g_fav_gifs_snap = NULL;
+static _Atomic int g_fav_gifs_in_acq = 0;
+static pthread_mutex_t g_fav_gifs_pub_lock = PTHREAD_MUTEX_INITIALIZER;
+
+struct profile_cache_entry {
+	bool used;
+	uint64_t lru_tick;
+	struct ztd_user_profile prof;
+};
+
+static pthread_mutex_t g_prof_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct profile_cache_entry g_prof_cache[MAX_PROFILE_CACHE];
+static _Atomic bool g_hydrating_dms = false;
+
+#define MAX_INVITE_CACHE 64
+
+struct invite_cache_entry {
+	bool used;
+	bool in_flight;
+	bool pending_jump;
+	uint64_t lru_tick;
+	struct invite_card_data data;
+};
+
+static pthread_mutex_t g_inv_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct invite_cache_entry g_inv_cache[MAX_INVITE_CACHE];
+
+static bool enqueue_job(const struct rest_job *j);
+static void rebuild_sticker_snap(void);
+static void hydrate_dm_previews_run(void);
+static void rest_fetch_invite_run(const char *code);
+static void rest_accept_invite_run(const char *code);
+static void rest_fetch_mentions_run(void);
+static void rest_pin_message_run(const char *channel_id, const char *msg_id, bool pin);
+static void rest_open_dm_run(const char *user_id, const char *display_name);
 
 static size_t rjson_append_raw(char *dst, size_t cap, size_t pos, const char *lit) {
 	size_t n = strlen(lit);
@@ -157,7 +223,10 @@ static CURL *get_thread_curl(void) {
 	CURL *c = pthread_getspecific(g_tls_curl_key);
 	if (!c) {
 		c = curl_easy_init();
-		if (c) pthread_setspecific(g_tls_curl_key, c);
+		if (c) {
+			curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+			pthread_setspecific(g_tls_curl_key, c);
+		}
 	}
 	return c;
 }
@@ -352,6 +421,7 @@ static char *api_request_err(const char *method, const char *path, const char *r
 		curl_easy_setopt(c, CURLOPT_HEADERDATA, &hdrs);
 		curl_easy_setopt(c, CURLOPT_TIMEOUT, 25L);
 		curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
+		curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
 		if (body) curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
 
 		CURLcode rc = curl_easy_perform(c);
@@ -374,7 +444,7 @@ static char *api_request_err(const char *method, const char *path, const char *r
 					}
 				}
 			}
-			fprintf(stderr, "[ztdiscord:rest] 429 %s %s retry_after=%.2fs\n", method, path, wait_s);
+			fprintf(stderr, "[zedcord:rest] 429 %s %s retry_after=%.2fs\n", method, path, wait_s);
 			free(mb.data);
 			if (wait_s > 10.0) wait_s = 10.0;
 			usleep((useconds_t)((wait_s + 0.15) * 1000000.0));
@@ -382,8 +452,14 @@ static char *api_request_err(const char *method, const char *path, const char *r
 		}
 		if (rc != CURLE_OK || code < 200 || code >= 300) {
 			const char *b = (mb.data && mb.data[0]) ? mb.data : curl_easy_strerror(rc);
-			fprintf(stderr, "[ztdiscord:rest] %s %s -> HTTP %ld (rc=%d) body=%.300s\n", method, path, code, (int)rc, b ? b : "");
-			if (err_out && err_n > 0) snprintf(err_out, err_n, "HTTP %ld: %.120s", code, b ? b : "error");
+			fprintf(stderr, "[zedcord:rest] %s %s -> HTTP %ld (rc=%d) body=%.300s\n", method, path, code, (int)rc, b ? b : "");
+			if (err_out && err_n > 0) {
+				if (code == 413 || (b && strstr(b, "40005"))) {
+					snprintf(err_out, err_n, "File too large for Discord upload limit");
+				} else {
+					snprintf(err_out, err_n, "HTTP %ld: %.120s", code, b ? b : "error");
+				}
+			}
 			free(mb.data);
 			return NULL;
 		}
@@ -399,11 +475,20 @@ static char *api_request(const char *method, const char *path, const char *route
 	return api_request_err(method, path, route_key, body, use_auth, code_out, len_out, NULL, 0);
 }
 
+static bool fetch_messages_before_impl(const char *channel_id, const char *oldest_msg_id, int limit, bool pre_locked_loading);
+
 static bool job_dup_matches(const struct rest_job *a, const struct rest_job *b) {
 	if (a->kind != b->kind) return false;
-	if (a->kind == RJ_MESSAGES || a->kind == RJ_GUILD_CHANNELS) return strcmp(a->ch, b->ch) == 0;
-	if (a->kind == RJ_FORUM_THREADS) return strcmp(a->ch, b->ch) == 0 && strcmp(a->mid, b->mid) == 0;
-	if (a->kind == RJ_BOOTSTRAP || a->kind == RJ_MY_PROFILE) return true;
+	if (a->kind == RJ_MESSAGES || a->kind == RJ_MESSAGES_BEFORE || a->kind == RJ_GUILD_CHANNELS)
+		return strcmp(a->ch, b->ch) == 0;
+	if (a->kind == RJ_FORUM_THREADS || a->kind == RJ_USER_PROFILE)
+		return strcmp(a->ch, b->ch) == 0 && strcmp(a->mid, b->mid) == 0;
+	if (a->kind == RJ_INVITE_FETCH || a->kind == RJ_INVITE_ACCEPT || a->kind == RJ_OPEN_DM)
+		return strcmp(a->ch, b->ch) == 0;
+	if (a->kind == RJ_BOOTSTRAP || a->kind == RJ_MY_PROFILE ||
+	    a->kind == RJ_STICKER_REFRESH || a->kind == RJ_FRECENCY || a->kind == RJ_HYDRATE_DMS ||
+	    a->kind == RJ_MENTIONS_FETCH)
+		return true;
 	return false;
 }
 
@@ -416,6 +501,8 @@ static void execute_job(const struct rest_job *j) {
 		rest_fetch_guilds();
 		rest_fetch_relationships();
 		rest_fetch_sticker_packs();
+		rest_fetch_frecency_settings();
+		if (!perf_auto_active()) rest_hydrate_dm_previews_async();
 		break;
 	case RJ_MY_PROFILE:
 		rest_fetch_my_profile();
@@ -428,6 +515,9 @@ static void execute_job(const struct rest_job *j) {
 		break;
 	case RJ_MESSAGES:
 		rest_fetch_messages(j->ch, NULL, 50);
+		break;
+	case RJ_MESSAGES_BEFORE:
+		fetch_messages_before_impl(j->ch, j->mid, j->animated > 0 ? j->animated : 50, true);
 		break;
 	case RJ_SEND:
 		rest_send_message(j->ch, j->val, j->mid);
@@ -452,6 +542,34 @@ static void execute_job(const struct rest_job *j) {
 		rest_reaction_toggle(j->ch, j->mid, &r, j->burst, j->add);
 		break;
 	}
+	case RJ_STICKER_REFRESH:
+		rebuild_sticker_snap();
+		store_wake_ui();
+		break;
+	case RJ_FRECENCY:
+		rest_fetch_frecency_settings();
+		break;
+	case RJ_USER_PROFILE:
+		rest_fetch_user_profile(j->mid, j->ch, NULL);
+		break;
+	case RJ_HYDRATE_DMS:
+		hydrate_dm_previews_run();
+		break;
+	case RJ_INVITE_FETCH:
+		rest_fetch_invite_run(j->ch);
+		break;
+	case RJ_INVITE_ACCEPT:
+		rest_accept_invite_run(j->ch);
+		break;
+	case RJ_MENTIONS_FETCH:
+		rest_fetch_mentions_run();
+		break;
+	case RJ_PIN_MSG:
+		rest_pin_message_run(j->ch, j->mid, j->add);
+		break;
+	case RJ_OPEN_DM:
+		rest_open_dm_run(j->ch, j->val);
+		break;
 	default:
 		break;
 	}
@@ -483,28 +601,63 @@ static void *rest_worker(void *arg) {
 	return NULL;
 }
 
-static void enqueue_job(const struct rest_job *j) {
+static bool enqueue_job(const struct rest_job *j) {
 	pthread_mutex_lock(&g_pool_lock);
 	if (g_pool_stop || !g_pool_started) {
 		pthread_mutex_unlock(&g_pool_lock);
-		return;
+		return false;
 	}
 	if (j->kind == RJ_MESSAGES || j->kind == RJ_GUILD_CHANNELS ||
-	    j->kind == RJ_FORUM_THREADS || j->kind == RJ_BOOTSTRAP || j->kind == RJ_MY_PROFILE) {
+	    j->kind == RJ_FORUM_THREADS || j->kind == RJ_BOOTSTRAP || j->kind == RJ_MY_PROFILE ||
+	    j->kind == RJ_STICKER_REFRESH || j->kind == RJ_FRECENCY ||
+	    j->kind == RJ_USER_PROFILE || j->kind == RJ_HYDRATE_DMS) {
 		for (int i = 0; i < REST_WORKERS; i++) {
-			if (job_dup_matches(&g_active[i], j)) { pthread_mutex_unlock(&g_pool_lock); return; }
+			if (job_dup_matches(&g_active[i], j)) { pthread_mutex_unlock(&g_pool_lock); return false; }
 		}
 		for (int i = 0; i < g_q_count; i++) {
 			int qidx = (g_q_head + i) % REST_QUEUE_CAP;
-			if (job_dup_matches(&g_queue[qidx], j)) { pthread_mutex_unlock(&g_pool_lock); return; }
+			if (job_dup_matches(&g_queue[qidx], j)) { pthread_mutex_unlock(&g_pool_lock); return false; }
 		}
 	}
-	if (g_q_count >= REST_QUEUE_CAP) { pthread_mutex_unlock(&g_pool_lock); return; }
+	if (g_q_count >= REST_QUEUE_CAP) { pthread_mutex_unlock(&g_pool_lock); return false; }
 	g_queue[g_q_tail] = *j;
 	g_q_tail = (g_q_tail + 1) % REST_QUEUE_CAP;
 	g_q_count++;
 	pthread_cond_signal(&g_pool_cond);
 	pthread_mutex_unlock(&g_pool_lock);
+	return true;
+}
+
+static void free_sticker_snap(struct ztd_sticker_snap *s) {
+	if (!s) return;
+	free(s->items);
+	free(s);
+}
+
+static void publish_sticker_snap(struct ztd_sticker_snap *next) {
+	pthread_mutex_lock(&g_sticker_pub_lock);
+	struct ztd_sticker_snap *old = atomic_exchange_explicit(&g_sticker_snap, next, memory_order_seq_cst);
+	if (old) {
+		while (atomic_load_explicit(&g_sticker_in_acq, memory_order_seq_cst) > 0) sched_yield();
+		rest_release_stickers_snap(old);
+	}
+	pthread_mutex_unlock(&g_sticker_pub_lock);
+}
+
+static void free_fav_gifs_snap(struct ztd_fav_gifs_snap *s) {
+	if (!s) return;
+	free(s->items);
+	free(s);
+}
+
+static void publish_fav_gifs_snap(struct ztd_fav_gifs_snap *next) {
+	pthread_mutex_lock(&g_fav_gifs_pub_lock);
+	struct ztd_fav_gifs_snap *old = atomic_exchange_explicit(&g_fav_gifs_snap, next, memory_order_seq_cst);
+	if (old) {
+		while (atomic_load_explicit(&g_fav_gifs_in_acq, memory_order_seq_cst) > 0) sched_yield();
+		rest_release_fav_gifs_snap(old);
+	}
+	pthread_mutex_unlock(&g_fav_gifs_pub_lock);
 }
 
 void rest_init(void) {
@@ -520,6 +673,7 @@ void rest_init(void) {
 		curl_share_setopt(g_curl_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
 	}
 	g_pool_stop = false;
+	atomic_store_explicit(&g_stop_flag, false, memory_order_release);
 	g_q_head = g_q_tail = g_q_count = 0;
 	memset(g_active, 0, sizeof(g_active));
 	g_pool_started = true;
@@ -533,11 +687,15 @@ void rest_shutdown(void) {
 	pthread_mutex_lock(&g_pool_lock);
 	if (!g_pool_started) { pthread_mutex_unlock(&g_pool_lock); return; }
 	g_pool_stop = true;
+	atomic_store_explicit(&g_stop_flag, true, memory_order_release);
 	g_q_head = g_q_tail = g_q_count = 0;
 	pthread_cond_broadcast(&g_pool_cond);
 	pthread_mutex_unlock(&g_pool_lock);
 
 	for (int i = 0; i < REST_WORKERS; i++) pthread_join(g_workers[i], NULL);
+
+	publish_sticker_snap(NULL);
+	publish_fav_gifs_snap(NULL);
 
 	pthread_mutex_lock(&g_pool_lock);
 	g_pool_started = false;
@@ -579,7 +737,9 @@ static void parse_clan_tag_slice(const struct jscan_val *pg, char *tag, size_t t
 		if (jscan_key_eq(k, kl, "tag")) {
 			char tmp[32];
 			jscan_str_unescape(&v, tmp, sizeof(tmp));
-			if (allow_empty || tmp[0]) snprintf(tag, tag_n, "%s", tmp);
+			if (allow_empty || tmp[0]) {
+				if (tag_n > 0) snprintf(tag, tag_n, "%.*s", (int)(tag_n - 1), tmp);
+			}
 		}
 	}
 }
@@ -785,6 +945,8 @@ static void ingest_channel_slice(const struct jscan_val *ch, const char *guild_i
 	memset(&r0_user, 0, sizeof(r0_user));
 	int recip_count = 0;
 
+	char ow_json[4096];
+	ow_json[0] = '\0';
 	const char *p = ch->ptr, *end = ch->ptr + ch->len, *k = NULL;
 	size_t kl = 0;
 	struct jscan_val v;
@@ -796,6 +958,10 @@ static void ingest_channel_slice(const struct jscan_val *ch, const char *guild_i
 		else if (jscan_key_eq(k, kl, "name")) jscan_str_unescape(&v, c.name, sizeof(c.name));
 		else if (jscan_key_eq(k, kl, "topic")) jscan_str_unescape(&v, c.topic, sizeof(c.topic));
 		else if (jscan_key_eq(k, kl, "position")) c.position = (int)jscan_i64(&v, 0);
+		else if (jscan_key_eq(k, kl, "flags")) c.flags = (uint32_t)jscan_i64(&v, 0);
+		else if (jscan_key_eq(k, kl, "permission_overwrites") && v.type == 'a') {
+			jscan_raw_copy(&v, ow_json, sizeof(ow_json));
+		}
 		else if (jscan_key_eq(k, kl, "last_message_id")) jscan_str_unescape(&v, c.last_message_id, sizeof(c.last_message_id));
 		else if (jscan_key_eq(k, kl, "recipients") && v.type == 'a') {
 			const char *rp = v.ptr, *rend = v.ptr + v.len;
@@ -823,6 +989,7 @@ static void ingest_channel_slice(const struct jscan_val *ch, const char *guild_i
 		if (r0_user.id[0]) store_upsert_user(&r0_user);
 	}
 	store_upsert_channel(&c);
+	if (ow_json[0]) store_set_channel_overwrites(c.id, c.flags, ow_json);
 }
 
 bool rest_fetch_dms(void) {
@@ -1051,34 +1218,341 @@ static void compact_attachments_slice(const struct jscan_val *arr, char *out, si
 	else out[0] = '\0';
 }
 
-static void extract_msg_fallback(const struct jscan_val *snaps, const struct jscan_val *poll,
-	const struct jscan_val *embeds, const struct jscan_val *comps, char *out, size_t n) {
+static size_t preview_append_char(char *dst, size_t cap, size_t pos, char c) {
+	if (pos + 1 < cap) {
+		dst[pos++] = c;
+		dst[pos] = '\0';
+	}
+	return pos;
+}
+
+static size_t preview_append_str(char *dst, size_t cap, size_t pos, const char *s) {
+	if (!s) return pos;
+	while (*s && pos + 1 < cap) dst[pos++] = *s++;
+	if (cap > 0) dst[pos < cap ? pos : cap - 1] = '\0';
+	return pos;
+}
+
+static size_t collapse_single_line(const char *src, bool expand_mentions, char *out, size_t cap) {
+	if (!out || cap == 0) return 0;
 	out[0] = '\0';
-	if (snaps && snaps->type == 'a') {
-		const char *p = snaps->ptr, *end = snaps->ptr + snaps->len;
-		struct jscan_val s0;
-		if (jscan_arr_next(&p, end, &s0) && s0.type == 'o') {
-			const char *op = s0.ptr, *oend = s0.ptr + s0.len, *k = NULL;
-			size_t kl = 0;
-			struct jscan_val v;
-			while (jscan_obj_next(&op, oend, &k, &kl, &v)) {
-				if (jscan_key_eq(k, kl, "message") && v.type == 'o') {
-					const char *mp = v.ptr, *mend = v.ptr + v.len, *mk = NULL;
-					size_t mkl = 0;
-					struct jscan_val mv;
-					while (jscan_obj_next(&mp, mend, &mk, &mkl, &mv)) {
-						if (jscan_key_eq(mk, mkl, "content")) {
-							char sc[512];
-							jscan_str_unescape(&mv, sc, sizeof(sc));
-							if (sc[0]) { snprintf(out, n, "[Forwarded] %s", sc); return; }
+	if (!src || !src[0]) return 0;
+	size_t pos = 0;
+	bool prev_sp = true;
+	for (const char *p = src; *p && pos + 1 < cap; ) {
+		if (expand_mentions && *p == '<') {
+			const char *q = p + 1;
+			char kind = 0;
+			if (*q == '@') {
+				q++;
+				if (*q == '!') { q++; kind = 'u'; }
+				else if (*q == '&') { q++; kind = 'r'; }
+				else kind = 'u';
+			} else if (*q == '#') {
+				q++;
+				kind = 'c';
+			}
+			if (kind) {
+				const char *dstart = q;
+				while (*q >= '0' && *q <= '9') q++;
+				size_t dlen = (size_t)(q - dstart);
+				if (dlen > 0 && dlen < 32 && *q == '>') {
+					char id[32];
+					memcpy(id, dstart, dlen);
+					id[dlen] = '\0';
+					if (kind == 'u') {
+						struct ztd_user u;
+						char name[96] = "";
+						if (store_get_user(id, &u)) {
+							display_name_pick(u.global_name, u.username, name, sizeof(name));
+						}
+						if (name[0]) {
+							pos = preview_append_char(out, cap, pos, '@');
+							pos = preview_append_str(out, cap, pos, name);
+						} else {
+							pos = preview_append_str(out, cap, pos, "@user");
+						}
+					} else if (kind == 'r') {
+						pos = preview_append_str(out, cap, pos, "@role");
+					} else {
+						char cname[128] = "";
+						if (store_get_guild_channel_name(id, cname, sizeof(cname)) && cname[0]) {
+							pos = preview_append_char(out, cap, pos, '#');
+							pos = preview_append_str(out, cap, pos, cname);
+						} else {
+							pos = preview_append_str(out, cap, pos, "#channel");
 						}
 					}
+					prev_sp = false;
+					p = q + 1;
+					continue;
 				}
 			}
-			snprintf(out, n, "[Forwarded message]");
-			return;
+		}
+		char c = *p++;
+		if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+			if (!prev_sp) {
+				pos = preview_append_char(out, cap, pos, ' ');
+				prev_sp = true;
+			}
+		} else {
+			pos = preview_append_char(out, cap, pos, c);
+			prev_sp = false;
 		}
 	}
+	while (pos > 0 && out[pos - 1] == ' ') pos--;
+	out[pos] = '\0';
+	return pos;
+}
+
+static bool json_arr_nonempty(const char *s) {
+	if (!s || !s[0]) return false;
+	const char *p = s;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+	if (*p != '[') return false;
+	p++;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+	return *p != ']' && *p != '\0';
+}
+
+static bool filename_has_ext(const char *fn, const char *const *exts, int n) {
+	if (!fn || !fn[0]) return false;
+	const char *dot = strrchr(fn, '.');
+	if (!dot || !dot[1]) return false;
+	for (int i = 0; i < n; i++) {
+		if (strcasecmp(dot, exts[i]) == 0) return true;
+	}
+	return false;
+}
+
+static void preview_from_embeds(const char *json, char *out, size_t cap) {
+	out[0] = '\0';
+	if (!json || !json[0]) return;
+	const char *p = jscan_ws(json, json + strlen(json));
+	const char *end = json + strlen(json);
+	if (p >= end || *p != '[') return;
+	struct jscan_val e0;
+	if (!jscan_arr_next(&p, end, &e0) || e0.type != 'o') return;
+	char type[32] = "", title[256] = "";
+	const char *op = e0.ptr, *oend = e0.ptr + e0.len, *k = NULL;
+	size_t kl = 0;
+	struct jscan_val v;
+	while (jscan_obj_next(&op, oend, &k, &kl, &v)) {
+		if (jscan_key_eq(k, kl, "type")) jscan_str_unescape(&v, type, sizeof(type));
+		else if (jscan_key_eq(k, kl, "title")) jscan_str_unescape(&v, title, sizeof(title));
+	}
+	if (strcmp(type, "gifv") == 0) {
+		snprintf(out, cap, "GIF");
+	} else if (title[0]) {
+		collapse_single_line(title, false, out, cap);
+		if (!out[0]) snprintf(out, cap, "Embed");
+	} else {
+		snprintf(out, cap, "Embed");
+	}
+}
+
+static bool json_id_in_array_str(const char *arr_json, const char *id) {
+	if (!arr_json || !arr_json[0] || !id || !id[0]) return false;
+	char q[40];
+	snprintf(q, sizeof(q), "\"%s\"", id);
+	return strstr(arr_json, q) != NULL;
+}
+
+static void parse_call_obj(const struct jscan_val *obj, struct ztd_message *m, bool *has_ended, bool *has_parts) {
+	if (has_ended) *has_ended = false;
+	if (has_parts) *has_parts = false;
+	if (!obj || obj->type != 'o' || !m) return;
+	const char *cp = obj->ptr, *cend = obj->ptr + obj->len, *ck = NULL;
+	size_t ckl = 0;
+	struct jscan_val cv;
+	while (jscan_obj_next(&cp, cend, &ck, &ckl, &cv)) {
+		if (jscan_key_eq(ck, ckl, "ended_timestamp") && cv.type == 's') {
+			jscan_str_unescape(&cv, m->call_ended_ts, sizeof(m->call_ended_ts));
+			if (has_ended && m->call_ended_ts[0]) *has_ended = true;
+		} else if (jscan_key_eq(ck, ckl, "participants") && cv.type == 'a') {
+			jscan_raw_copy(&cv, m->call_participants_json, sizeof(m->call_participants_json));
+			if (has_parts && m->call_participants_json[0]) *has_parts = true;
+		}
+	}
+}
+
+void format_msg_preview(const struct ztd_message *m, const char *self_id, bool is_group_dm, char *out, size_t out_n) {
+	if (!out || out_n == 0) return;
+	out[0] = '\0';
+	if (!m) return;
+
+	if (m->msg_type == 3) {
+		bool ended = (m->call_ended_ts[0] != '\0' || m->call_ended_epoch > 0);
+		bool participated = (self_id && self_id[0] &&
+			(strcmp(m->author_id, self_id) == 0 ||
+			 json_id_in_array_str(m->call_participants_json, self_id)));
+		if (ended && !participated) snprintf(out, out_n, "Missed a call");
+		else if (!ended) snprintf(out, out_n, "Started a call");
+		else snprintf(out, out_n, "Call ended");
+		return;
+	}
+	if (m->msg_type != 0 && !m->content[0]) {
+		switch (m->msg_type) {
+		case 1: snprintf(out, out_n, "Added someone to the group"); return;
+		case 2: snprintf(out, out_n, "Left or removed someone"); return;
+		case 4: snprintf(out, out_n, "Changed the channel name"); return;
+		case 5: snprintf(out, out_n, "Changed the channel icon"); return;
+		case 6: snprintf(out, out_n, "Pinned a message"); return;
+		case 7: snprintf(out, out_n, "Joined the server"); return;
+		case 8: case 9: case 10: case 11: snprintf(out, out_n, "Boosted the server"); return;
+		case 18: snprintf(out, out_n, "Started a thread"); return;
+		case 20: snprintf(out, out_n, "Used a command"); return;
+		default: break;
+		}
+	}
+
+	char prefix[128] = "";
+	if (self_id && self_id[0] && strcmp(m->author_id, self_id) == 0) {
+		snprintf(prefix, sizeof(prefix), "You: ");
+	} else if (is_group_dm && m->author_name[0]) {
+		char clean_author[96];
+		collapse_single_line(m->author_name, false, clean_author, sizeof(clean_author));
+		if (clean_author[0]) snprintf(prefix, sizeof(prefix), "%s: ", clean_author);
+	}
+
+	char body[256] = "";
+	if (m->content[0]) {
+		char expanded[512] = "";
+		collapse_single_line(m->content, true, expanded, sizeof(expanded));
+		text_spans_strip_preview(expanded, body, sizeof(body));
+	}
+
+	if (m->is_forwarded) {
+		if (body[0]) {
+			const char *inner = body;
+			if (strncmp(inner, "[Forwarded] ", 12) == 0) inner += 12;
+			else if (strcmp(inner, "[Forwarded message]") == 0) inner = "";
+			char fbuf[256];
+			if (inner[0] && strncmp(inner, "Forwarded:", 10) != 0 && strcmp(inner, "Forwarded message") != 0)
+				snprintf(fbuf, sizeof(fbuf), "Forwarded: %s", inner);
+			else if (inner[0])
+				snprintf(fbuf, sizeof(fbuf), "%s", inner);
+			else
+				snprintf(fbuf, sizeof(fbuf), "Forwarded message");
+			snprintf(body, sizeof(body), "%s", fbuf);
+		} else {
+			snprintf(body, sizeof(body), "Forwarded message");
+		}
+	} else if (!body[0]) {
+		if (m->flags & ZTD_MSG_FLAG_VOICE) {
+			snprintf(body, sizeof(body), "Voice message");
+		} else if (json_arr_nonempty(m->stickers_json)) {
+			snprintf(body, sizeof(body), "Sticker");
+		} else if (json_arr_nonempty(m->attachments_json)) {
+			static const char *const img_exts[] = { ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif" };
+			static const char *const vid_exts[] = { ".mp4", ".mov", ".webm", ".mkv" };
+			struct ztd_attachment atts[10];
+			int n = msg_parse_attachments(m->attachments_json, atts, 10);
+			int n_img = 0, n_vid = 0, n_other = 0;
+			for (int i = 0; i < n; i++) {
+				if (strncmp(atts[i].content_type, "image/", 6) == 0 ||
+				    filename_has_ext(atts[i].filename, img_exts, 6)) n_img++;
+				else if (strncmp(atts[i].content_type, "video/", 6) == 0 ||
+				         filename_has_ext(atts[i].filename, vid_exts, 4)) n_vid++;
+				else n_other++;
+			}
+			if (n <= 0) snprintf(body, sizeof(body), "Attachment");
+			else if (n_img > 0 && n_vid == 0 && n_other == 0) {
+				if (n_img == 1) snprintf(body, sizeof(body), "Photo");
+				else snprintf(body, sizeof(body), "%d photos", n_img);
+			} else if (n_vid > 0 && n_img == 0 && n_other == 0) {
+				if (n_vid == 1) snprintf(body, sizeof(body), "Video");
+				else snprintf(body, sizeof(body), "%d videos", n_vid);
+			} else if (n_img > 1) {
+				snprintf(body, sizeof(body), "%d photos", n_img);
+			} else if (n_img == 1) {
+				snprintf(body, sizeof(body), "Photo");
+			} else if (n_vid > 0) {
+				snprintf(body, sizeof(body), "Video");
+			} else {
+				snprintf(body, sizeof(body), "Attachment");
+			}
+		} else if (json_arr_nonempty(m->embeds_json)) {
+			preview_from_embeds(m->embeds_json, body, sizeof(body));
+		}
+	}
+
+	if (!body[0]) return;
+	snprintf(out, out_n, "%s%s", prefix, body);
+	out[out_n - 1] = '\0';
+}
+
+static void compact_embeds_slice(const struct jscan_val *arr, char *out, size_t cap) {
+	out[0] = '\0';
+	if (!arr || arr->type != 'a' || cap < 4) return;
+	const char *ap = arr->ptr, *aend = arr->ptr + arr->len;
+	struct jscan_val elem;
+	size_t pos = 0;
+	out[pos++] = '[';
+	out[pos] = '\0';
+	int count = 0;
+	while (count < 10 && jscan_arr_next(&ap, aend, &elem)) {
+		if (elem.type != 'o') continue;
+		size_t need = (count > 0 ? 1 : 0) + elem.len + 2;
+		if (pos + need > cap) break;
+		if (count > 0) out[pos++] = ',';
+		memcpy(out + pos, elem.ptr, elem.len);
+		pos += elem.len;
+		out[pos] = '\0';
+		count++;
+	}
+	if (count == 0) { out[0] = '\0'; return; }
+	if (pos + 1 < cap) { out[pos++] = ']'; out[pos] = '\0'; }
+	else out[0] = '\0';
+}
+
+static void unpack_forwarded_msg(struct ztd_message *m, const struct jscan_val *msg_ref, const struct jscan_val *snaps) {
+	if (msg_ref && msg_ref->type == 'o') {
+		const char *rp = msg_ref->ptr, *rend = msg_ref->ptr + msg_ref->len, *rk = NULL;
+		size_t rkl = 0;
+		struct jscan_val rv;
+		while (jscan_obj_next(&rp, rend, &rk, &rkl, &rv)) {
+			if (jscan_key_eq(rk, rkl, "type") && jscan_i64(&rv, 0) == 1) {
+				m->is_forwarded = 1;
+				break;
+			}
+		}
+	}
+	if (!snaps || snaps->type != 'a') return;
+	const char *p = snaps->ptr, *end = snaps->ptr + snaps->len;
+	struct jscan_val s0;
+	if (!jscan_arr_next(&p, end, &s0) || s0.type != 'o') return;
+	const char *sp = s0.ptr, *send = s0.ptr + s0.len, *sk = NULL;
+	size_t skl = 0;
+	struct jscan_val sv;
+	while (jscan_obj_next(&sp, send, &sk, &skl, &sv)) {
+		if (!jscan_key_eq(sk, skl, "message") || sv.type != 'o') continue;
+		m->is_forwarded = 1;
+		const char *mp = sv.ptr, *mend = sv.ptr + sv.len, *mk = NULL;
+		size_t mkl = 0;
+		struct jscan_val mv;
+		while (jscan_obj_next(&mp, mend, &mk, &mkl, &mv)) {
+			if (jscan_key_eq(mk, mkl, "content") && !m->content[0]) {
+				jscan_str_unescape(&mv, m->content, sizeof(m->content));
+			} else if (jscan_key_eq(mk, mkl, "timestamp") && !m->forward_ts[0]) {
+				jscan_str_unescape(&mv, m->forward_ts, sizeof(m->forward_ts));
+			} else if (jscan_key_eq(mk, mkl, "flags")) {
+				m->flags |= (int)jscan_i64(&mv, 0);
+			} else if (jscan_key_eq(mk, mkl, "attachments") && mv.type == 'a' && !m->attachments_json[0]) {
+				compact_attachments_slice(&mv, m->attachments_json, sizeof(m->attachments_json));
+			} else if (jscan_key_eq(mk, mkl, "sticker_items") && mv.type == 'a' && !m->stickers_json[0]) {
+				jscan_raw_copy(&mv, m->stickers_json, sizeof(m->stickers_json));
+			} else if (jscan_key_eq(mk, mkl, "embeds") && mv.type == 'a' && !m->embeds_json[0]) {
+				compact_embeds_slice(&mv, m->embeds_json, sizeof(m->embeds_json));
+			}
+		}
+		break;
+	}
+}
+
+static void extract_msg_fallback(const struct jscan_val *poll, const struct jscan_val *embeds,
+	const struct jscan_val *comps, char *out, size_t n) {
+	out[0] = '\0';
 	if (poll && poll->type == 'o') {
 		const char *op = poll->ptr, *oend = poll->ptr + poll->len, *k = NULL;
 		size_t kl = 0;
@@ -1127,11 +1601,11 @@ static void extract_msg_fallback(const struct jscan_val *snaps, const struct jsc
 	}
 }
 
-static bool ingest_message_slice(const struct jscan_val *jm, char *id_out, size_t id_n) {
+static bool ingest_message_slice_out(const struct jscan_val *jm, char *id_out, size_t id_n, struct ztd_message *msg_out) {
 	if (!jm || jm->type != 'o') return false;
 	struct ztd_message m;
 	memset(&m, 0, sizeof(m));
-	struct jscan_val snaps = {0}, poll = {0}, embeds = {0}, comps = {0};
+	struct jscan_val snaps = {0}, msg_ref = {0}, poll = {0}, embeds = {0}, comps = {0};
 	const char *p = jm->ptr, *end = jm->ptr + jm->len, *k = NULL;
 	size_t kl = 0;
 	struct jscan_val v;
@@ -1141,6 +1615,8 @@ static bool ingest_message_slice(const struct jscan_val *jm, char *id_out, size_
 		else if (jscan_key_eq(k, kl, "content")) jscan_str_unescape(&v, m.content, sizeof(m.content));
 		else if (jscan_key_eq(k, kl, "timestamp")) jscan_str_unescape(&v, m.timestamp, sizeof(m.timestamp));
 		else if (jscan_key_eq(k, kl, "edited_timestamp")) jscan_str_unescape(&v, m.edited_at, sizeof(m.edited_at));
+		else if (jscan_key_eq(k, kl, "type")) m.msg_type = (uint8_t)jscan_i64(&v, 0);
+		else if (jscan_key_eq(k, kl, "call") && v.type == 'o') parse_call_obj(&v, &m, NULL, NULL);
 		else if (jscan_key_eq(k, kl, "flags")) m.flags = (int)jscan_i64(&v, 0);
 		else if (jscan_key_eq(k, kl, "author") && v.type == 'o') {
 			char un[96] = "", gn[96] = "";
@@ -1160,6 +1636,8 @@ static bool ingest_message_slice(const struct jscan_val *jm, char *id_out, size_
 					display_name_pick(gn, un, m.reply_author, sizeof(m.reply_author));
 				}
 			}
+		} else if (jscan_key_eq(k, kl, "message_reference") && v.type == 'o') {
+			msg_ref = v;
 		} else if (jscan_key_eq(k, kl, "attachments") && v.type == 'a') {
 			compact_attachments_slice(&v, m.attachments_json, sizeof(m.attachments_json));
 		} else if (jscan_key_eq(k, kl, "sticker_items") && v.type == 'a') {
@@ -1168,15 +1646,25 @@ static bool ingest_message_slice(const struct jscan_val *jm, char *id_out, size_
 			jscan_raw_copy(&v, m.reactions_json, sizeof(m.reactions_json));
 		} else if (jscan_key_eq(k, kl, "message_snapshots") && v.type == 'a') snaps = v;
 		else if (jscan_key_eq(k, kl, "poll") && v.type == 'o') poll = v;
-		else if (jscan_key_eq(k, kl, "embeds") && v.type == 'a') embeds = v;
-		else if (jscan_key_eq(k, kl, "components") && v.type == 'a') comps = v;
+		else if (jscan_key_eq(k, kl, "embeds") && v.type == 'a') {
+			embeds = v;
+			compact_embeds_slice(&v, m.embeds_json, sizeof(m.embeds_json));
+		} else if (jscan_key_eq(k, kl, "components") && v.type == 'a') comps = v;
 	}
 	if (!m.id[0] || !m.channel_id[0]) return false;
-	if (!m.content[0]) extract_msg_fallback(&snaps, &poll, &embeds, &comps, m.content, sizeof(m.content));
+	unpack_forwarded_msg(&m, &msg_ref, &snaps);
+	if (!m.content[0] && !m.is_forwarded && !m.attachments_json[0] && !m.stickers_json[0]) {
+		extract_msg_fallback(&poll, m.embeds_json[0] ? NULL : &embeds, &comps, m.content, sizeof(m.content));
+	}
 	m.snowflake = snowflake_to_u64(m.id);
 	store_upsert_message(&m);
 	if (id_out && id_n > 0) snprintf(id_out, id_n, "%s", m.id);
+	if (msg_out) *msg_out = m;
 	return true;
+}
+
+static bool ingest_message_slice(const struct jscan_val *jm, char *id_out, size_t id_n) {
+	return ingest_message_slice_out(jm, id_out, id_n, NULL);
 }
 
 bool rest_fetch_messages(const char *channel_id, const char *before_id, int limit) {
@@ -1208,18 +1696,228 @@ bool rest_fetch_messages(const char *channel_id, const char *before_id, int limi
 		return false;
 	}
 	int count = 0;
+	struct ztd_message cur, newest;
+	memset(&newest, 0, sizeof(newest));
 	struct jscan_val jm;
 	store_begin_tx();
 	while (jscan_arr_next(&p, end, &jm)) {
-		if (ingest_message_slice(&jm, NULL, 0)) count++;
+		if (ingest_message_slice_out(&jm, NULL, 0, &cur)) {
+			if (bsf == 0 && cur.snowflake >= newest.snowflake) newest = cur;
+			count++;
+		}
 	}
 	store_commit_tx();
 	free(resp);
+	if (bsf == 0 && newest.id[0]) {
+		struct ztd_channel *dms = calloc(128, sizeof(*dms));
+		if (dms) {
+			int nd = store_get_dms(dms, 128);
+			for (int i = 0; i < nd; i++) {
+				if (strcmp(dms[i].id, channel_id) == 0) {
+					struct ztd_config cfg = config_snapshot();
+					char preview[160] = "";
+					bool is_group_dm = (dms[i].type == 3);
+					format_msg_preview(&newest, cfg.user_id, is_group_dm, preview, sizeof(preview));
+					int64_t ts_ms = newest.snowflake > 0
+						? (int64_t)((newest.snowflake >> 22) + 1420070400000ULL)
+						: 0;
+					store_update_channel_preview(channel_id, newest.author_id, preview, ts_ms, newest.id);
+					break;
+				}
+			}
+			free(dms);
+		}
+	}
 	malloc_trim(0);
 	set_ch_state(channel_id, count > 0 ? CH_STATE_OK : CH_STATE_EMPTY, count > 0 ? "" : "No messages in this channel.");
 	async_snap_notify_chat_dirty(channel_id);
 	store_wake_ui();
 	return true;
+}
+
+static struct ch_history_entry *hist_find_or_alloc_locked(const char *channel_id) {
+	uint64_t tick = atomic_fetch_add_explicit(&g_lru_clock, 1, memory_order_relaxed) + 1;
+	uint64_t oldest = UINT64_MAX;
+	int oldest_slot = 0;
+	for (int i = 0; i < g_n_hist_states; i++) {
+		if (strcmp(g_hist_states[i].id, channel_id) == 0) {
+			g_hist_states[i].last_used = tick;
+			return &g_hist_states[i];
+		}
+		if (!g_hist_states[i].loading && g_hist_states[i].last_used < oldest) {
+			oldest = g_hist_states[i].last_used;
+			oldest_slot = i;
+		}
+	}
+	int slot = (g_n_hist_states < MAX_CH_STATES) ? g_n_hist_states++ : oldest_slot;
+	memset(&g_hist_states[slot], 0, sizeof(g_hist_states[slot]));
+	snprintf(g_hist_states[slot].id, sizeof(g_hist_states[slot].id), "%.31s", channel_id);
+	g_hist_states[slot].last_used = tick;
+	return &g_hist_states[slot];
+}
+
+bool rest_channel_history_loading(const char *channel_id) {
+	if (!channel_id || !channel_id[0]) return false;
+	bool loading = false;
+	pthread_mutex_lock(&g_hist_lock);
+	for (int i = 0; i < g_n_hist_states; i++) {
+		if (strcmp(g_hist_states[i].id, channel_id) == 0) {
+			loading = g_hist_states[i].loading;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_hist_lock);
+	return loading;
+}
+
+bool rest_channel_history_reached_start(const char *channel_id) {
+	if (!channel_id || !channel_id[0]) return false;
+	bool reached = false;
+	pthread_mutex_lock(&g_hist_lock);
+	for (int i = 0; i < g_n_hist_states; i++) {
+		if (strcmp(g_hist_states[i].id, channel_id) == 0) {
+			reached = g_hist_states[i].reached_start;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_hist_lock);
+	return reached;
+}
+
+void rest_channel_history_reset(const char *channel_id) {
+	if (!channel_id || !channel_id[0]) return;
+	pthread_mutex_lock(&g_hist_lock);
+	for (int i = 0; i < g_n_hist_states; i++) {
+		if (strcmp(g_hist_states[i].id, channel_id) == 0) {
+			g_hist_states[i].loading = false;
+			g_hist_states[i].reached_start = false;
+			g_hist_states[i].retry_after_ms = 0;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_hist_lock);
+}
+
+static bool fetch_messages_before_impl(const char *channel_id, const char *oldest_msg_id, int limit, bool pre_locked_loading) {
+	if (!channel_id || !channel_id[0] || !oldest_msg_id || !oldest_msg_id[0]) {
+		if (pre_locked_loading && channel_id && channel_id[0]) {
+			pthread_mutex_lock(&g_hist_lock);
+			struct ch_history_entry *e = hist_find_or_alloc_locked(channel_id);
+			e->loading = false;
+			pthread_mutex_unlock(&g_hist_lock);
+		}
+		return false;
+	}
+	if (limit <= 0 || limit > 100) limit = 50;
+	uint64_t bsf = snowflake_to_u64(oldest_msg_id);
+	if (bsf == 0) {
+		if (pre_locked_loading) {
+			pthread_mutex_lock(&g_hist_lock);
+			struct ch_history_entry *e = hist_find_or_alloc_locked(channel_id);
+			e->loading = false;
+			pthread_mutex_unlock(&g_hist_lock);
+		}
+		return false;
+	}
+
+	uint64_t now = platform_now_ms();
+	pthread_mutex_lock(&g_hist_lock);
+	struct ch_history_entry *e = hist_find_or_alloc_locked(channel_id);
+	if ((!pre_locked_loading && e->loading) || e->reached_start || (e->retry_after_ms > 0 && now < e->retry_after_ms)) {
+		if (pre_locked_loading) e->loading = false;
+		pthread_mutex_unlock(&g_hist_lock);
+		return false;
+	}
+	e->loading = true;
+	pthread_mutex_unlock(&g_hist_lock);
+
+	char path[192], route[96], err[160];
+	snprintf(path, sizeof(path), "/channels/%s/messages?before=%llu&limit=%d",
+		channel_id, (unsigned long long)bsf, limit);
+	snprintf(route, sizeof(route), "GET:/channels/%s/messages", channel_id);
+	long code = 0;
+	size_t rlen = 0;
+	char *resp = api_request_err("GET", path, route, NULL, true, &code, &rlen, err, sizeof(err));
+	if (!resp) {
+		pthread_mutex_lock(&g_hist_lock);
+		e = hist_find_or_alloc_locked(channel_id);
+		e->loading = false;
+		if (code == 429) {
+			/* Do NOT set reached_start on 429 */
+			e->retry_after_ms = platform_now_ms() + 3000ULL;
+		}
+		pthread_mutex_unlock(&g_hist_lock);
+		async_snap_notify_chat_dirty(channel_id);
+		store_wake_ui();
+		return false;
+	}
+
+	const char *p = jscan_ws(resp, resp + rlen), *end = resp + rlen;
+	if (p >= end || *p != '[') {
+		free(resp);
+		pthread_mutex_lock(&g_hist_lock);
+		e = hist_find_or_alloc_locked(channel_id);
+		e->loading = false;
+		pthread_mutex_unlock(&g_hist_lock);
+		async_snap_notify_chat_dirty(channel_id);
+		store_wake_ui();
+		return false;
+	}
+
+	int raw_count = 0;
+	struct jscan_val jm;
+	store_begin_tx();
+	while (jscan_arr_next(&p, end, &jm)) {
+		raw_count++;
+		ingest_message_slice_out(&jm, NULL, 0, NULL);
+	}
+	store_commit_tx();
+	free(resp);
+
+	pthread_mutex_lock(&g_hist_lock);
+	e = hist_find_or_alloc_locked(channel_id);
+	e->loading = false;
+	e->retry_after_ms = 0;
+	if (raw_count < limit) {
+		e->reached_start = true;
+	}
+	pthread_mutex_unlock(&g_hist_lock);
+
+	malloc_trim(0);
+	async_snap_notify_chat_dirty(channel_id);
+	store_wake_ui();
+	return true;
+}
+
+bool rest_fetch_messages_before(const char *channel_id, const char *oldest_msg_id, int limit) {
+	return fetch_messages_before_impl(channel_id, oldest_msg_id, limit, false);
+}
+
+void rest_fetch_messages_before_async(const char *channel_id, const char *oldest_msg_id, int limit) {
+	if (!channel_id || !channel_id[0] || !oldest_msg_id || !oldest_msg_id[0]) return;
+	if (limit <= 0 || limit > 100) limit = 50;
+	uint64_t now = platform_now_ms();
+	pthread_mutex_lock(&g_hist_lock);
+	struct ch_history_entry *e = hist_find_or_alloc_locked(channel_id);
+	if (e->loading || e->reached_start || (e->retry_after_ms > 0 && now < e->retry_after_ms)) {
+		pthread_mutex_unlock(&g_hist_lock);
+		return;
+	}
+	e->loading = true;
+	pthread_mutex_unlock(&g_hist_lock);
+
+	struct rest_job j;
+	memset(&j, 0, sizeof(j));
+	j.kind = RJ_MESSAGES_BEFORE;
+	snprintf(j.ch, sizeof(j.ch), "%.31s", channel_id);
+	snprintf(j.mid, sizeof(j.mid), "%.31s", oldest_msg_id);
+	j.animated = limit;
+	if (!enqueue_job(&j)) {
+		pthread_mutex_lock(&g_hist_lock);
+		e = hist_find_or_alloc_locked(channel_id);
+		e->loading = false;
+		pthread_mutex_unlock(&g_hist_lock);
+	}
 }
 
 bool rest_send_message(const char *channel_id, const char *content, const char *reply_to_id) {
@@ -1429,12 +2127,15 @@ bool rest_reaction_toggle(const char *channel_id, const char *msg_id, const stru
 	snprintf(route, sizeof(route), "REACT:/channels/%s/messages", channel_id);
 	long code = 0;
 	char *resp = api_request(add ? "PUT" : "DELETE", path, route, NULL, true, &code, NULL);
-	if (!resp) return false;
+	if (!resp) {
+		/* Revert optimistic local mutation on non-2xx failure */
+		store_apply_reaction_delta(channel_id, msg_id, r->name, r->id, r->animated, burst, true, !add, false, -1, -1);
+		async_snap_notify_chat_dirty(channel_id);
+		store_wake_ui();
+		return false;
+	}
 	free(resp);
-	if (add) store_reaction_add(channel_id, msg_id, r->name, r->id, r->animated, burst, true);
-	else store_reaction_remove(channel_id, msg_id, r->name, r->id, burst, true);
-	async_snap_notify_chat_dirty(channel_id);
-	store_wake_ui();
+	/* DO NOT mutate count on HTTP 2xx: optimistic update was already applied and Gateway confirms. */
 	return true;
 }
 
@@ -1463,6 +2164,377 @@ int rest_reaction_users(const char *channel_id, const char *msg_id, const char *
 	}
 	free(resp);
 	return n;
+}
+
+static void rebuild_sticker_snap(void) {
+	struct ztd_sticker *tmp = calloc(512, sizeof(*tmp));
+	if (!tmp) return;
+	int n = store_get_stickers(NULL, tmp, 512);
+	struct ztd_sticker_snap *s = calloc(1, sizeof(*s));
+	if (!s) {
+		free(tmp);
+		return;
+	}
+	atomic_init(&s->refcnt, 1);
+	if (n > 0) {
+		s->items = calloc((size_t)n, sizeof(*s->items));
+		if (s->items) {
+			memcpy(s->items, tmp, (size_t)n * sizeof(*tmp));
+			s->count = n;
+		}
+	}
+	free(tmp);
+	publish_sticker_snap(s);
+}
+
+struct ztd_sticker_snap *rest_acquire_stickers_snap(const char *guild_id) {
+	(void)guild_id;
+	atomic_fetch_add_explicit(&g_sticker_in_acq, 1, memory_order_seq_cst);
+	struct ztd_sticker_snap *s = atomic_load_explicit(&g_sticker_snap, memory_order_seq_cst);
+	if (s) atomic_fetch_add_explicit(&s->refcnt, 1, memory_order_relaxed);
+	atomic_fetch_sub_explicit(&g_sticker_in_acq, 1, memory_order_seq_cst);
+	if (!s) {
+		struct rest_job j;
+		memset(&j, 0, sizeof(j));
+		j.kind = RJ_STICKER_REFRESH;
+		enqueue_job(&j);
+	}
+	return s;
+}
+
+void rest_release_stickers_snap(struct ztd_sticker_snap *snap) {
+	if (!snap) return;
+	if (atomic_fetch_sub_explicit(&snap->refcnt, 1, memory_order_acq_rel) == 1) {
+		free_sticker_snap(snap);
+	}
+}
+
+static bool url_is_static_preview_hint(const char *u) {
+	if (!u || !u[0]) return false;
+	if (strstr(u, "preview") != NULL || strstr(u, "format=webp") != NULL) return true;
+	const char *q = strchr(u, '?');
+	size_t len = q ? (size_t)(q - u) : strlen(u);
+	if (len >= 4 && strncasecmp(u + len - 4, ".gif", 4) == 0) return false;
+	if (len >= 4 && strncasecmp(u + len - 4, ".mp4", 4) == 0) return false;
+	if (len >= 5 && strncasecmp(u + len - 5, ".webm", 5) == 0) return false;
+	return true;
+}
+
+static void derive_gif_poster_url(const char *src_url, const char *preview_hint, char *out, size_t out_n) {
+	if (!out || out_n == 0) return;
+	out[0] = '\0';
+	if (preview_hint && url_is_static_preview_hint(preview_hint)) {
+		snprintf(out, out_n, "%s", preview_hint);
+		return;
+	}
+	if (src_url && src_url[0]) {
+		bool is_discord_proxy = (strstr(src_url, "media.discordapp.net/") != NULL) ||
+					(strstr(src_url, "images-ext-") != NULL && strstr(src_url, "discordapp.net") != NULL);
+		if (is_discord_proxy) {
+			if (strstr(src_url, "format=") != NULL) {
+				if (strstr(src_url, "format=webp") != NULL) {
+					snprintf(out, out_n, "%s", src_url);
+				}
+				return;
+			}
+			snprintf(out, out_n, "%s%sformat=webp&width=160&height=160",
+				src_url, strchr(src_url, '?') ? "&" : "?");
+		}
+	}
+}
+
+void rest_publish_fav_gifs(const struct proto_fav_gif *gifs, int count) {
+	if (!gifs || count < 0) count = 0;
+	if (count > 256) count = 256;
+	struct ztd_fav_gifs_snap *s = calloc(1, sizeof(*s));
+	if (!s) return;
+	atomic_init(&s->refcnt, 1);
+	if (count > 0) {
+		s->items = calloc((size_t)count, sizeof(*s->items));
+		if (s->items) {
+			int out_n = 0;
+			for (int i = 0; i < count; i++) {
+				const char *main_url = gifs[i].url[0] ? gifs[i].url : gifs[i].src;
+				const char *prev_url = gifs[i].src[0] ? gifs[i].src : gifs[i].url;
+				if (!main_url[0]) continue;
+				snprintf(s->items[out_n].url, sizeof(s->items[out_n].url), "%s", main_url);
+				snprintf(s->items[out_n].preview_url, sizeof(s->items[out_n].preview_url), "%s", prev_url);
+				derive_gif_poster_url(prev_url, NULL, s->items[out_n].poster_url, sizeof(s->items[out_n].poster_url));
+				if (!s->items[out_n].poster_url[0] && main_url != prev_url) {
+					derive_gif_poster_url(main_url, NULL, s->items[out_n].poster_url, sizeof(s->items[out_n].poster_url));
+				}
+				s->items[out_n].width = gifs[i].width;
+				s->items[out_n].height = gifs[i].height;
+				out_n++;
+			}
+			s->count = out_n;
+		}
+	}
+	publish_fav_gifs_snap(s);
+	store_wake_ui();
+}
+
+struct ztd_fav_gifs_snap *rest_acquire_fav_gifs_snap(void) {
+	atomic_fetch_add_explicit(&g_fav_gifs_in_acq, 1, memory_order_seq_cst);
+	struct ztd_fav_gifs_snap *s = atomic_load_explicit(&g_fav_gifs_snap, memory_order_seq_cst);
+	if (s) atomic_fetch_add_explicit(&s->refcnt, 1, memory_order_relaxed);
+	atomic_fetch_sub_explicit(&g_fav_gifs_in_acq, 1, memory_order_seq_cst);
+	return s;
+}
+
+void rest_release_fav_gifs_snap(struct ztd_fav_gifs_snap *snap) {
+	if (!snap) return;
+	if (atomic_fetch_sub_explicit(&snap->refcnt, 1, memory_order_acq_rel) == 1) {
+		free_fav_gifs_snap(snap);
+	}
+}
+
+bool rest_fetch_frecency_settings(void) {
+	long code = 0;
+	size_t rlen = 0;
+	char *resp = api_request("GET", "/users/@me/settings-proto/2", "GET:/users/@me/settings-proto/2", NULL, true, &code, &rlen);
+	if (!resp) return false;
+	const char *p = resp, *end = resp + rlen, *k = NULL;
+	size_t kl = 0;
+	struct jscan_val v;
+	char *b64 = NULL;
+	while (jscan_obj_next(&p, end, &k, &kl, &v)) {
+		if (jscan_key_eq(k, kl, "settings") && v.type == 's' && v.len > 0) {
+			b64 = malloc(v.len + 1);
+			if (b64) jscan_str_unescape(&v, b64, v.len + 1);
+			break;
+		}
+	}
+	free(resp);
+	if (!b64) return false;
+	struct proto_fav_gif *gifs = calloc(256, sizeof(*gifs));
+	if (gifs) {
+		int n = proto_decode_favorite_gifs(b64, gifs, 256);
+		if (n >= 0) rest_publish_fav_gifs(gifs, n);
+		free(gifs);
+	}
+	free(b64);
+	malloc_trim(0);
+	return true;
+}
+
+void rest_fetch_frecency_settings_async(void) {
+	struct rest_job j;
+	memset(&j, 0, sizeof(j));
+	j.kind = RJ_FRECENCY;
+	enqueue_job(&j);
+}
+
+static void profile_cache_put(const struct ztd_user_profile *p) {
+	pthread_mutex_lock(&g_prof_lock);
+	uint64_t tick = atomic_fetch_add_explicit(&g_lru_clock, 1, memory_order_relaxed) + 1;
+	int slot = -1;
+	int empty = -1;
+	uint64_t oldest = UINT64_MAX;
+	int oldest_slot = 0;
+	for (int i = 0; i < MAX_PROFILE_CACHE; i++) {
+		if (g_prof_cache[i].used) {
+			if (strcmp(g_prof_cache[i].prof.user_id, p->user_id) == 0 &&
+			    strcmp(g_prof_cache[i].prof.guild_id, p->guild_id) == 0) {
+				slot = i;
+				break;
+			}
+			if (g_prof_cache[i].lru_tick < oldest) {
+				oldest = g_prof_cache[i].lru_tick;
+				oldest_slot = i;
+			}
+		} else if (empty < 0) {
+			empty = i;
+		}
+	}
+	if (slot < 0) slot = (empty >= 0) ? empty : oldest_slot;
+	g_prof_cache[slot].used = true;
+	g_prof_cache[slot].lru_tick = tick;
+	g_prof_cache[slot].prof = *p;
+	pthread_mutex_unlock(&g_prof_lock);
+}
+
+bool rest_get_cached_profile(const char *user_id, const char *guild_id, struct ztd_user_profile *out) {
+	if (!user_id || !user_id[0]) return false;
+	const char *gid = (guild_id && guild_id[0]) ? guild_id : "";
+	uint64_t now = platform_now_ms();
+	bool hit = false;
+	pthread_mutex_lock(&g_prof_lock);
+	for (int i = 0; i < MAX_PROFILE_CACHE; i++) {
+		if (!g_prof_cache[i].used) continue;
+		if (strcmp(g_prof_cache[i].prof.user_id, user_id) == 0 &&
+		    strcmp(g_prof_cache[i].prof.guild_id, gid) == 0) {
+			if (now - g_prof_cache[i].prof.fetched_ms <= PROFILE_CACHE_TTL_MS) {
+				g_prof_cache[i].lru_tick = atomic_fetch_add_explicit(&g_lru_clock, 1, memory_order_relaxed) + 1;
+				if (out) *out = g_prof_cache[i].prof;
+				hit = true;
+			}
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_prof_lock);
+	return hit;
+}
+
+bool rest_fetch_user_profile(const char *user_id, const char *guild_id, struct ztd_user_profile *out) {
+	if (!user_id || !user_id[0]) return false;
+	const char *gid = (guild_id && guild_id[0]) ? guild_id : "";
+	char path[256];
+	if (gid[0]) {
+		snprintf(path, sizeof(path),
+			"/users/%s/profile?with_mutual_guilds=true&with_mutual_friends_count=true&guild_id=%s",
+			user_id, gid);
+	} else {
+		snprintf(path, sizeof(path),
+			"/users/%s/profile?with_mutual_guilds=true&with_mutual_friends_count=true",
+			user_id);
+	}
+	long code = 0;
+	size_t rlen = 0;
+	char *resp = api_request("GET", path, "GET:/users/profile", NULL, true, &code, &rlen);
+	if (!resp) return false;
+
+	struct ztd_user_profile prof;
+	memset(&prof, 0, sizeof(prof));
+	snprintf(prof.user_id, sizeof(prof.user_id), "%.31s", user_id);
+	snprintf(prof.guild_id, sizeof(prof.guild_id), "%.31s", gid);
+
+	struct ztd_user su;
+	if (store_get_user(user_id, &su)) {
+		snprintf(prof.status, sizeof(prof.status), "%s", su.status);
+		snprintf(prof.custom_status, sizeof(prof.custom_status), "%s", su.custom_status);
+	}
+
+	char g_bio[512] = "", g_pronouns[64] = "", g_banner[96] = "";
+	char gm_bio[512] = "", gm_pronouns[64] = "", gm_banner[96] = "";
+	bool saw_obj = false;
+
+	const char *p = resp, *end = resp + rlen, *k = NULL;
+	size_t kl = 0;
+	struct jscan_val v;
+	while (jscan_obj_next(&p, end, &k, &kl, &v)) {
+		saw_obj = true;
+		if (jscan_key_eq(k, kl, "user") && v.type == 'o') {
+			const char *up = v.ptr, *uend = v.ptr + v.len, *uk = NULL;
+			size_t ukl = 0;
+			struct jscan_val uv;
+			while (jscan_obj_next(&up, uend, &uk, &ukl, &uv)) {
+				if (jscan_key_eq(uk, ukl, "username")) jscan_str_unescape(&uv, prof.username, sizeof(prof.username));
+				else if (jscan_key_eq(uk, ukl, "global_name")) jscan_str_unescape(&uv, prof.global_name, sizeof(prof.global_name));
+				else if (jscan_key_eq(uk, ukl, "avatar")) jscan_str_unescape(&uv, prof.avatar, sizeof(prof.avatar));
+				else if (jscan_key_eq(uk, ukl, "banner")) jscan_str_unescape(&uv, prof.banner, sizeof(prof.banner));
+				else if (jscan_key_eq(uk, ukl, "bio") && !g_bio[0]) jscan_str_unescape(&uv, g_bio, sizeof(g_bio));
+				else if (jscan_key_eq(uk, ukl, "accent_color") && uv.type == 'n') {
+					prof.accent_color = (uint32_t)jscan_i64(&uv, 0);
+					prof.has_accent = true;
+				} else if ((jscan_key_eq(uk, ukl, "primary_guild") || jscan_key_eq(uk, ukl, "clan")) && uv.type == 'o') {
+					parse_clan_tag_slice(&uv, prof.clan_tag, sizeof(prof.clan_tag), true);
+				}
+			}
+		} else if (jscan_key_eq(k, kl, "user_profile") && v.type == 'o') {
+			const char *up = v.ptr, *uend = v.ptr + v.len, *uk = NULL;
+			size_t ukl = 0;
+			struct jscan_val uv;
+			while (jscan_obj_next(&up, uend, &uk, &ukl, &uv)) {
+				if (jscan_key_eq(uk, ukl, "bio")) jscan_str_unescape(&uv, g_bio, sizeof(g_bio));
+				else if (jscan_key_eq(uk, ukl, "pronouns")) jscan_str_unescape(&uv, g_pronouns, sizeof(g_pronouns));
+				else if (jscan_key_eq(uk, ukl, "banner")) jscan_str_unescape(&uv, g_banner, sizeof(g_banner));
+				else if (jscan_key_eq(uk, ukl, "accent_color") && uv.type == 'n') {
+					prof.accent_color = (uint32_t)jscan_i64(&uv, 0);
+					prof.has_accent = true;
+				}
+			}
+		} else if (jscan_key_eq(k, kl, "guild_member") && v.type == 'o') {
+			const char *mp = v.ptr, *mend = v.ptr + v.len, *mk = NULL;
+			size_t mkl = 0;
+			struct jscan_val mv;
+			while (jscan_obj_next(&mp, mend, &mk, &mkl, &mv)) {
+				if (jscan_key_eq(mk, mkl, "joined_at")) jscan_str_unescape(&mv, prof.joined_at, sizeof(prof.joined_at));
+				else if (jscan_key_eq(mk, mkl, "nick")) jscan_str_unescape(&mv, prof.nick, sizeof(prof.nick));
+				else if (jscan_key_eq(mk, mkl, "roles") && mv.type == 'a') {
+					const char *rp = mv.ptr, *rend = mv.ptr + mv.len;
+					struct jscan_val rv;
+					while (prof.n_roles < 8 && jscan_arr_next(&rp, rend, &rv)) {
+						jscan_str_unescape(&rv, prof.role_names[prof.n_roles], sizeof(prof.role_names[0]));
+						if (prof.role_names[prof.n_roles][0]) prof.n_roles++;
+					}
+				}
+			}
+		} else if (jscan_key_eq(k, kl, "guild_member_profile") && v.type == 'o') {
+			const char *mp = v.ptr, *mend = v.ptr + v.len, *mk = NULL;
+			size_t mkl = 0;
+			struct jscan_val mv;
+			while (jscan_obj_next(&mp, mend, &mk, &mkl, &mv)) {
+				if (jscan_key_eq(mk, mkl, "bio")) jscan_str_unescape(&mv, gm_bio, sizeof(gm_bio));
+				else if (jscan_key_eq(mk, mkl, "pronouns")) jscan_str_unescape(&mv, gm_pronouns, sizeof(gm_pronouns));
+				else if (jscan_key_eq(mk, mkl, "banner")) jscan_str_unescape(&mv, gm_banner, sizeof(gm_banner));
+			}
+		} else if (jscan_key_eq(k, kl, "mutual_guilds") && v.type == 'a') {
+			const char *gp = v.ptr, *gend = v.ptr + v.len;
+			struct jscan_val go;
+			while (jscan_arr_next(&gp, gend, &go)) prof.mutual_guilds++;
+		} else if (jscan_key_eq(k, kl, "mutual_friends_count") && v.type == 'n') {
+			prof.mutual_friends = (int)jscan_i64(&v, 0);
+		}
+	}
+	free(resp);
+	if (!saw_obj) return false;
+
+	snprintf(prof.bio, sizeof(prof.bio), "%s", gm_bio[0] ? gm_bio : g_bio);
+	snprintf(prof.pronouns, sizeof(prof.pronouns), "%s", gm_pronouns[0] ? gm_pronouns : g_pronouns);
+	if (gm_banner[0]) snprintf(prof.banner, sizeof(prof.banner), "%s", gm_banner);
+	else if (g_banner[0]) snprintf(prof.banner, sizeof(prof.banner), "%s", g_banner);
+
+	prof.hydrated = true;
+	prof.fetched_ms = platform_now_ms();
+	profile_cache_put(&prof);
+	if (out) *out = prof;
+	store_wake_ui();
+	return true;
+}
+
+void rest_fetch_user_profile_async(const char *user_id, const char *guild_id) {
+	if (!user_id || !user_id[0]) return;
+	struct rest_job j;
+	memset(&j, 0, sizeof(j));
+	j.kind = RJ_USER_PROFILE;
+	snprintf(j.mid, sizeof(j.mid), "%.31s", user_id);
+	if (guild_id && guild_id[0]) snprintf(j.ch, sizeof(j.ch), "%.31s", guild_id);
+	enqueue_job(&j);
+}
+
+static void hydrate_dm_previews_run(void) {
+	struct ztd_channel *dms = calloc(12, sizeof(*dms));
+	if (dms) {
+		int n = store_get_dms(dms, 12);
+		int fetched = 0;
+		for (int i = 0; i < n; i++) {
+			if (atomic_load_explicit(&g_stop_flag, memory_order_acquire)) break;
+			if (dms[i].id[0] && dms[i].last_message_id[0] && !dms[i].last_msg_preview[0]) {
+				if (fetched > 0) usleep(120000);
+				if (atomic_load_explicit(&g_stop_flag, memory_order_acquire)) break;
+				rest_fetch_messages(dms[i].id, NULL, 1);
+				fetched++;
+			}
+		}
+		free(dms);
+	}
+	malloc_trim(0);
+	atomic_store_explicit(&g_hydrating_dms, false, memory_order_release);
+}
+
+void rest_hydrate_dm_previews_async(void) {
+	bool expected = false;
+	if (!atomic_compare_exchange_strong_explicit(&g_hydrating_dms, &expected, true,
+		memory_order_acq_rel, memory_order_relaxed)) {
+		return;
+	}
+	struct rest_job j;
+	memset(&j, 0, sizeof(j));
+	j.kind = RJ_HYDRATE_DMS;
+	if (!enqueue_job(&j)) {
+		atomic_store_explicit(&g_hydrating_dms, false, memory_order_release);
+	}
 }
 
 bool rest_fetch_sticker_packs(void) {
@@ -1510,7 +2582,25 @@ bool rest_fetch_sticker_packs(void) {
 	}
 	store_commit_tx();
 	free(resp);
+	rebuild_sticker_snap();
 	return true;
+}
+
+static void parse_tenor_media_fmt(const struct jscan_val *obj, char *url_out, size_t url_n, int *w_out, int *h_out) {
+	if (!obj || obj->type != 'o') return;
+	const char *p = obj->ptr, *end = obj->ptr + obj->len, *k = NULL;
+	size_t kl = 0;
+	struct jscan_val v;
+	while (jscan_obj_next(&p, end, &k, &kl, &v)) {
+		if (jscan_key_eq(k, kl, "url") && v.type == 's') {
+			jscan_str_unescape(&v, url_out, url_n);
+		} else if (jscan_key_eq(k, kl, "dims") && v.type == 'a' && w_out && h_out) {
+			const char *ap = v.ptr, *aend = v.ptr + v.len;
+			struct jscan_val dv;
+			if (jscan_arr_next(&ap, aend, &dv)) *w_out = (int)jscan_i64(&dv, *w_out);
+			if (jscan_arr_next(&ap, aend, &dv)) *h_out = (int)jscan_i64(&dv, *h_out);
+		}
+	}
 }
 
 static int parse_gif_array(const struct jscan_val *arr, struct ztd_gif_item *out, int max, int n) {
@@ -1521,21 +2611,55 @@ static int parse_gif_array(const struct jscan_val *arr, struct ztd_gif_item *out
 		if (o.type != 'o') continue;
 		struct ztd_gif_item *g = &out[n];
 		memset(g, 0, sizeof(*g));
-		char src[512] = "", gif_src[512] = "";
+		char src[512] = "", gif_src[512] = "", itemurl[512] = "";
+		char preview_hint[512] = "", mf_prev[512] = "", mf_anim[512] = "";
+		int mf_w = 0, mf_h = 0;
 		const char *op = o.ptr, *oend = o.ptr + o.len, *k = NULL;
 		size_t kl = 0;
 		struct jscan_val v;
 		while (jscan_obj_next(&op, oend, &k, &kl, &v)) {
 			if (jscan_key_eq(k, kl, "title")) jscan_str_unescape(&v, g->title, sizeof(g->title));
 			else if (jscan_key_eq(k, kl, "url")) jscan_str_unescape(&v, g->url, sizeof(g->url));
+			else if (jscan_key_eq(k, kl, "itemurl")) jscan_str_unescape(&v, itemurl, sizeof(itemurl));
 			else if (jscan_key_eq(k, kl, "src")) jscan_str_unescape(&v, src, sizeof(src));
 			else if (jscan_key_eq(k, kl, "gif_src")) jscan_str_unescape(&v, gif_src, sizeof(gif_src));
-			else if (jscan_key_eq(k, kl, "width")) g->width = (int)jscan_i64(&v, 0);
+			else if (jscan_key_eq(k, kl, "preview") ||
+				 jscan_key_eq(k, kl, "tinygifpreview") ||
+				 jscan_key_eq(k, kl, "nanogifpreview") ||
+				 jscan_key_eq(k, kl, "gifpreview")) {
+				if (!preview_hint[0]) jscan_str_unescape(&v, preview_hint, sizeof(preview_hint));
+			} else if (jscan_key_eq(k, kl, "width")) g->width = (int)jscan_i64(&v, 0);
 			else if (jscan_key_eq(k, kl, "height")) g->height = (int)jscan_i64(&v, 0);
+			else if (jscan_key_eq(k, kl, "media_formats") && v.type == 'o') {
+				const char *mp = v.ptr, *mend = v.ptr + v.len, *mk = NULL;
+				size_t mkl = 0;
+				struct jscan_val mv;
+				while (jscan_obj_next(&mp, mend, &mk, &mkl, &mv)) {
+					if (jscan_key_eq(mk, mkl, "tinygifpreview") ||
+					    jscan_key_eq(mk, mkl, "nanogifpreview") ||
+					    jscan_key_eq(mk, mkl, "gifpreview")) {
+						if (!mf_prev[0]) parse_tenor_media_fmt(&mv, mf_prev, sizeof(mf_prev), NULL, NULL);
+					} else if (jscan_key_eq(mk, mkl, "nanomp4") ||
+						   jscan_key_eq(mk, mkl, "tinymp4") ||
+						   jscan_key_eq(mk, mkl, "tinygif")) {
+						if (!mf_anim[0]) parse_tenor_media_fmt(&mv, mf_anim, sizeof(mf_anim), &mf_w, &mf_h);
+					}
+				}
+			}
 		}
-		if (!g->url[0]) snprintf(g->url, sizeof(g->url), "%s", gif_src[0] ? gif_src : src);
-		snprintf(g->preview_url, sizeof(g->preview_url), "%s", src[0] ? src : gif_src);
-		if (!g->preview_url[0]) snprintf(g->preview_url, sizeof(g->preview_url), "%s", g->url);
+		if (!g->url[0]) {
+			const char *canon = itemurl[0] ? itemurl : (gif_src[0] ? gif_src : (mf_anim[0] ? mf_anim : src));
+			snprintf(g->url, sizeof(g->url), "%s", canon);
+		}
+		if (g->width <= 0 && mf_w > 0) g->width = mf_w;
+		if (g->height <= 0 && mf_h > 0) g->height = mf_h;
+		const char *anim_src = mf_anim[0] ? mf_anim : (src[0] ? src : (gif_src[0] ? gif_src : g->url));
+		snprintf(g->preview_url, sizeof(g->preview_url), "%s", anim_src);
+		const char *hint = preview_hint[0] ? preview_hint : mf_prev;
+		derive_gif_poster_url(g->preview_url, hint[0] ? hint : NULL, g->poster_url, sizeof(g->poster_url));
+		if (!g->poster_url[0] && g->url[0]) {
+			derive_gif_poster_url(g->url, NULL, g->poster_url, sizeof(g->poster_url));
+		}
 		if (g->url[0]) n++;
 	}
 	return n;
@@ -1710,15 +2834,21 @@ bool rest_upload_attachments_and_send(const char *channel_id, const char *conten
 		curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, put_xfer_cb);
 		curl_easy_setopt(c, CURLOPT_XFERINFODATA, &ctx);
 		curl_easy_setopt(c, CURLOPT_TIMEOUT, 180L);
+		curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
 		CURLcode rc = curl_easy_perform(c);
 		long hcode = 0;
 		curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &hcode);
 		curl_slist_free_all(hdr);
 		fclose(f);
 		if (rc != CURLE_OK || hcode < 200 || hcode >= 300) {
-			fprintf(stderr, "[ztdiscord:upload] PUT %s -> HTTP %ld (rc=%d) body=%.300s\n",
+			fprintf(stderr, "[zedcord:upload] PUT %s -> HTTP %ld (rc=%d) body=%.300s\n",
 				atts[i].filename, hcode, (int)rc, mb.data ? mb.data : curl_easy_strerror(rc));
-			if (err_out && err_n > 0) snprintf(err_out, err_n, "Upload PUT HTTP %ld", hcode);
+			if (err_out && err_n > 0) {
+				if (hcode == 413 || (mb.data && strstr(mb.data, "40005")))
+					snprintf(err_out, err_n, "File too large for Discord upload limit");
+				else
+					snprintf(err_out, err_n, "Upload PUT HTTP %ld", hcode);
+			}
 			free(mb.data);
 			return false;
 		}
@@ -1735,15 +2865,348 @@ void rest_send_sticker_async(const char *channel_id, const char *sticker_id, con
 }
 
 void rest_reaction_async(const char *channel_id, const char *msg_id, const char *emoji_name, const char *emoji_id, int animated, bool burst, bool add) {
+	if (!channel_id || !msg_id) return;
+	/* Apply optimistic local mutation once; rest_reaction_toggle reverts on failure. */
+	store_apply_reaction_delta(channel_id, msg_id, emoji_name, emoji_id, animated, burst, true, add, false, -1, -1);
+	async_snap_notify_chat_dirty(channel_id);
+	store_wake_ui();
 	struct rest_job j;
 	memset(&j, 0, sizeof(j));
 	j.kind = RJ_REACTION;
-	snprintf(j.ch, sizeof(j.ch), "%.31s", channel_id ? channel_id : "");
-	snprintf(j.mid, sizeof(j.mid), "%.31s", msg_id ? msg_id : "");
+	snprintf(j.ch, sizeof(j.ch), "%.31s", channel_id);
+	snprintf(j.mid, sizeof(j.mid), "%.31s", msg_id);
 	snprintf(j.val, sizeof(j.val), "%.63s", emoji_name ? emoji_name : "");
 	snprintf(j.eid, sizeof(j.eid), "%.31s", emoji_id ? emoji_id : "");
 	j.animated = animated;
 	j.burst = burst;
 	j.add = add;
 	enqueue_job(&j);
+}
+
+static int invite_cache_find_locked(const char *code) {
+	if (!code || !code[0]) return -1;
+	for (int i = 0; i < MAX_INVITE_CACHE; i++) {
+		if (g_inv_cache[i].used && strcmp(g_inv_cache[i].data.code, code) == 0) return i;
+	}
+	return -1;
+}
+
+static int invite_cache_alloc_locked(const char *code) {
+	int idx = invite_cache_find_locked(code);
+	if (idx >= 0) return idx;
+	int victim = -1;
+	uint64_t oldest = UINT64_MAX;
+	for (int i = 0; i < MAX_INVITE_CACHE; i++) {
+		if (!g_inv_cache[i].used) { victim = i; break; }
+		if (!g_inv_cache[i].in_flight && g_inv_cache[i].lru_tick < oldest) {
+			oldest = g_inv_cache[i].lru_tick;
+			victim = i;
+		}
+	}
+	if (victim < 0) victim = 0;
+	memset(&g_inv_cache[victim], 0, sizeof(g_inv_cache[victim]));
+	g_inv_cache[victim].used = true;
+	snprintf(g_inv_cache[victim].data.code, sizeof(g_inv_cache[victim].data.code), "%.31s", code);
+	return victim;
+}
+
+bool rest_get_invite_cached(const char *code, struct invite_card_data *out) {
+	if (!code || !code[0]) return false;
+	bool found = false;
+	pthread_mutex_lock(&g_inv_lock);
+	int idx = invite_cache_find_locked(code);
+	if (idx >= 0) {
+		g_inv_cache[idx].lru_tick = atomic_fetch_add_explicit(&g_lru_clock, 1, memory_order_relaxed);
+		if (out) *out = g_inv_cache[idx].data;
+		found = true;
+	}
+	pthread_mutex_unlock(&g_inv_lock);
+	return found;
+}
+
+void rest_fetch_invite_async(const char *code) {
+	if (!code || !code[0]) return;
+	bool need = false;
+	pthread_mutex_lock(&g_inv_lock);
+	int idx = invite_cache_find_locked(code);
+	if (idx < 0) {
+		idx = invite_cache_alloc_locked(code);
+		g_inv_cache[idx].data.state = INVITE_LOADING;
+		g_inv_cache[idx].data.updated_ms = platform_now_ms();
+		g_inv_cache[idx].in_flight = true;
+		g_inv_cache[idx].lru_tick = atomic_fetch_add_explicit(&g_lru_clock, 1, memory_order_relaxed);
+		need = true;
+	} else if (!g_inv_cache[idx].in_flight && g_inv_cache[idx].data.state == INVITE_LOADING) {
+		g_inv_cache[idx].in_flight = true;
+		need = true;
+	}
+	pthread_mutex_unlock(&g_inv_lock);
+	if (!need) return;
+	struct rest_job j;
+	memset(&j, 0, sizeof(j));
+	j.kind = RJ_INVITE_FETCH;
+	snprintf(j.ch, sizeof(j.ch), "%.31s", code);
+	enqueue_job(&j);
+}
+
+static void rest_fetch_invite_run(const char *code) {
+	if (!code || !code[0]) return;
+	char enc[96], path[256], err[192] = "";
+	rest_url_encode(code, enc, sizeof(enc));
+	snprintf(path, sizeof(path), "/invites/%s?with_counts=true&with_expiration=true", enc);
+	long http = 0;
+	size_t rlen = 0;
+	char *resp = api_request_err("GET", path, "GET:/invites", NULL, true, &http, &rlen, err, sizeof(err));
+
+	struct invite_card_data d;
+	memset(&d, 0, sizeof(d));
+	snprintf(d.code, sizeof(d.code), "%.31s", code);
+	d.updated_ms = platform_now_ms();
+
+	if (!resp) {
+		(void)http;
+		(void)err;
+		d.state = INVITE_INVALID;
+		pthread_mutex_lock(&g_inv_lock);
+		int idx = invite_cache_alloc_locked(code);
+		g_inv_cache[idx].data = d;
+		g_inv_cache[idx].in_flight = false;
+		g_inv_cache[idx].lru_tick = atomic_fetch_add_explicit(&g_lru_clock, 1, memory_order_relaxed);
+		pthread_mutex_unlock(&g_inv_lock);
+		async_snap_notify_chat_dirty(NULL);
+		store_wake_ui();
+		return;
+	}
+
+	int ch_type = 0;
+	const char *p = resp, *end = resp + rlen, *k = NULL;
+	size_t kl = 0;
+	struct jscan_val v;
+	while (jscan_obj_next(&p, end, &k, &kl, &v)) {
+		if (jscan_key_eq(k, kl, "guild") && v.type == 'o') {
+			const char *gp = v.ptr, *gend = v.ptr + v.len, *gk = NULL;
+			size_t gkl = 0;
+			struct jscan_val gv;
+			while (jscan_obj_next(&gp, gend, &gk, &gkl, &gv)) {
+				if (jscan_key_eq(gk, gkl, "id")) jscan_str_unescape(&gv, d.guild_id, sizeof(d.guild_id));
+				else if (jscan_key_eq(gk, gkl, "name")) jscan_str_unescape(&gv, d.guild_name, sizeof(d.guild_name));
+				else if (jscan_key_eq(gk, gkl, "icon")) jscan_str_unescape(&gv, d.guild_icon, sizeof(d.guild_icon));
+			}
+		} else if (jscan_key_eq(k, kl, "channel") && v.type == 'o') {
+			const char *cp = v.ptr, *cend = v.ptr + v.len, *ck = NULL;
+			size_t ckl = 0;
+			struct jscan_val cv;
+			while (jscan_obj_next(&cp, cend, &ck, &ckl, &cv)) {
+				if (jscan_key_eq(ck, ckl, "id")) jscan_str_unescape(&cv, d.channel_id, sizeof(d.channel_id));
+				else if (jscan_key_eq(ck, ckl, "name")) jscan_str_unescape(&cv, d.channel_name, sizeof(d.channel_name));
+				else if (jscan_key_eq(ck, ckl, "type")) ch_type = (int)jscan_i64(&cv, 0);
+			}
+		} else if (jscan_key_eq(k, kl, "approximate_presence_count")) {
+			d.approx_online = (int)jscan_i64(&v, 0);
+		} else if (jscan_key_eq(k, kl, "approximate_member_count")) {
+			d.approx_members = (int)jscan_i64(&v, 0);
+		}
+	}
+	free(resp);
+	d.is_group_dm = (!d.guild_id[0] && ch_type == 3);
+	d.state = INVITE_VALID;
+
+	pthread_mutex_lock(&g_inv_lock);
+	int idx = invite_cache_alloc_locked(code);
+	/* Don't clobber INVITE_JOINED if user already joined while fetch was running */
+	if (g_inv_cache[idx].data.state == INVITE_JOINED) d.state = INVITE_JOINED;
+	g_inv_cache[idx].data = d;
+	g_inv_cache[idx].in_flight = false;
+	g_inv_cache[idx].lru_tick = atomic_fetch_add_explicit(&g_lru_clock, 1, memory_order_relaxed);
+	pthread_mutex_unlock(&g_inv_lock);
+	async_snap_notify_chat_dirty(NULL);
+	store_wake_ui();
+}
+
+void rest_accept_invite_async(const char *code) {
+	if (!code || !code[0]) return;
+	pthread_mutex_lock(&g_inv_lock);
+	int idx = invite_cache_alloc_locked(code);
+	g_inv_cache[idx].data.state = INVITE_JOINING;
+	g_inv_cache[idx].data.updated_ms = platform_now_ms();
+	g_inv_cache[idx].in_flight = true;
+	g_inv_cache[idx].lru_tick = atomic_fetch_add_explicit(&g_lru_clock, 1, memory_order_relaxed);
+	pthread_mutex_unlock(&g_inv_lock);
+	store_wake_ui();
+
+	struct rest_job j;
+	memset(&j, 0, sizeof(j));
+	j.kind = RJ_INVITE_ACCEPT;
+	snprintf(j.ch, sizeof(j.ch), "%.31s", code);
+	enqueue_job(&j);
+}
+
+static void rest_accept_invite_run(const char *code) {
+	if (!code || !code[0]) return;
+	char enc[96], path[160], err[256] = "";
+	rest_url_encode(code, enc, sizeof(enc));
+	snprintf(path, sizeof(path), "/invites/%s", enc);
+	long http = 0;
+	size_t rlen = 0;
+	char *resp = api_request_err("POST", path, "POST:/invites", "{}", true, &http, &rlen, err, sizeof(err));
+
+	pthread_mutex_lock(&g_inv_lock);
+	int idx = invite_cache_alloc_locked(code);
+	g_inv_cache[idx].in_flight = false;
+	g_inv_cache[idx].data.updated_ms = platform_now_ms();
+	g_inv_cache[idx].lru_tick = atomic_fetch_add_explicit(&g_lru_clock, 1, memory_order_relaxed);
+
+	if (resp) {
+		const char *p = resp, *end = resp + rlen, *k = NULL;
+		size_t kl = 0;
+		struct jscan_val v;
+		while (jscan_obj_next(&p, end, &k, &kl, &v)) {
+			if (jscan_key_eq(k, kl, "guild") && v.type == 'o') {
+				const char *gp = v.ptr, *gend = v.ptr + v.len, *gk = NULL;
+				size_t gkl = 0;
+				struct jscan_val gv;
+				while (jscan_obj_next(&gp, gend, &gk, &gkl, &gv)) {
+					if (jscan_key_eq(gk, gkl, "id"))
+						jscan_str_unescape(&gv, g_inv_cache[idx].data.guild_id, sizeof(g_inv_cache[idx].data.guild_id));
+					else if (jscan_key_eq(gk, gkl, "name"))
+						jscan_str_unescape(&gv, g_inv_cache[idx].data.guild_name, sizeof(g_inv_cache[idx].data.guild_name));
+					else if (jscan_key_eq(gk, gkl, "icon"))
+						jscan_str_unescape(&gv, g_inv_cache[idx].data.guild_icon, sizeof(g_inv_cache[idx].data.guild_icon));
+				}
+			}
+		}
+		free(resp);
+		g_inv_cache[idx].data.state = INVITE_JOINED;
+		g_inv_cache[idx].pending_jump = true;
+	} else if (http == 400 && strstr(err, "captcha_key") != NULL) {
+		g_inv_cache[idx].data.state = INVITE_CAPTCHA_REQUIRED;
+	} else if (http == 404 || strstr(err, "10006") != NULL) {
+		g_inv_cache[idx].data.state = INVITE_INVALID;
+	} else {
+		g_inv_cache[idx].data.state = INVITE_VALID;
+	}
+	pthread_mutex_unlock(&g_inv_lock);
+	async_snap_notify_lists_dirty();
+	store_wake_ui();
+}
+
+void rest_notify_guild_joined(const char *guild_id) {
+	if (!guild_id || !guild_id[0]) return;
+	bool matched = false;
+	pthread_mutex_lock(&g_inv_lock);
+	for (int i = 0; i < MAX_INVITE_CACHE; i++) {
+		if (!g_inv_cache[i].used) continue;
+		if (g_inv_cache[i].data.guild_id[0] &&
+		    strcmp(g_inv_cache[i].data.guild_id, guild_id) == 0) {
+			g_inv_cache[i].data.state = INVITE_JOINED;
+			if (g_inv_cache[i].pending_jump) {
+				g_inv_cache[i].pending_jump = false;
+				matched = true;
+			}
+		}
+	}
+	pthread_mutex_unlock(&g_inv_lock);
+	if (matched) {
+		async_snap_notify_lists_dirty();
+		store_wake_ui();
+	}
+}
+
+void rest_fetch_mentions_async(void) {
+	struct rest_job j;
+	memset(&j, 0, sizeof(j));
+	j.kind = RJ_MENTIONS_FETCH;
+	enqueue_job(&j);
+}
+
+static void rest_fetch_mentions_run(void) {
+	long code = 0;
+	size_t rlen = 0;
+	char *resp = api_request("GET", "/users/@me/mentions?limit=25&roles=true&everyone=true",
+				 "GET:/users/@me/mentions", NULL, true, &code, &rlen);
+	if (!resp) return;
+	const char *p = jscan_ws(resp, resp + rlen), *end = resp + rlen;
+	if (p < end && *p == '[') {
+		store_begin_tx();
+		struct jscan_val elem;
+		while (jscan_arr_next(&p, end, &elem)) {
+			if (elem.type != 'o') continue;
+			struct ztd_mention mt;
+			memset(&mt, 0, sizeof(mt));
+			char raw_content[512] = "";
+			const char *op = elem.ptr, *oend = elem.ptr + elem.len, *k = NULL;
+			size_t kl = 0;
+			struct jscan_val v;
+			while (jscan_obj_next(&op, oend, &k, &kl, &v)) {
+				if (jscan_key_eq(k, kl, "id")) jscan_str_unescape(&v, mt.id, sizeof(mt.id));
+				else if (jscan_key_eq(k, kl, "channel_id")) jscan_str_unescape(&v, mt.channel_id, sizeof(mt.channel_id));
+				else if (jscan_key_eq(k, kl, "content")) jscan_str_unescape(&v, raw_content, sizeof(raw_content));
+				else if (jscan_key_eq(k, kl, "timestamp")) jscan_str_unescape(&v, mt.timestamp, sizeof(mt.timestamp));
+				else if (jscan_key_eq(k, kl, "author") && v.type == 'o') {
+					char un[96] = "", gn[96] = "";
+					parse_user_slice(&v, NULL, 0, un, sizeof(un), gn, sizeof(gn), NULL, 0);
+					display_name_pick(gn, un, mt.author_name, sizeof(mt.author_name));
+				}
+			}
+			if (raw_content[0]) text_spans_strip_preview(raw_content, mt.content, sizeof(mt.content));
+			if (mt.id[0]) store_upsert_mention(&mt);
+		}
+		store_commit_tx();
+		store_wake_ui();
+	}
+	free(resp);
+}
+
+void rest_pin_message_async(const char *channel_id, const char *msg_id, bool pin) {
+	if (!channel_id || !channel_id[0] || !msg_id || !msg_id[0]) return;
+	struct rest_job j;
+	memset(&j, 0, sizeof(j));
+	j.kind = RJ_PIN_MSG;
+	snprintf(j.ch, sizeof(j.ch), "%.31s", channel_id);
+	snprintf(j.mid, sizeof(j.mid), "%.31s", msg_id);
+	j.add = pin;
+	enqueue_job(&j);
+}
+
+static void rest_pin_message_run(const char *channel_id, const char *msg_id, bool pin) {
+	if (!channel_id || !channel_id[0] || !msg_id || !msg_id[0]) return;
+	char path[160], route[96];
+	snprintf(path, sizeof(path), "/channels/%s/pins/%s", channel_id, msg_id);
+	snprintf(route, sizeof(route), "PIN:/channels/%s/pins", channel_id);
+	long code = 0;
+	char *resp = api_request(pin ? "PUT" : "DELETE", path, route, NULL, true, &code, NULL);
+	if (resp) {
+		free(resp);
+		async_snap_notify_chat_dirty(channel_id);
+		store_wake_ui();
+	}
+}
+
+void rest_open_dm_async(const char *user_id, const char *display_name) {
+	if (!user_id || !user_id[0]) return;
+	struct rest_job j;
+	memset(&j, 0, sizeof(j));
+	j.kind = RJ_OPEN_DM;
+	snprintf(j.ch, sizeof(j.ch), "%.31s", user_id);
+	snprintf(j.val, sizeof(j.val), "%.95s", display_name ? display_name : "");
+	enqueue_job(&j);
+}
+
+static void rest_open_dm_run(const char *user_id, const char *display_name) {
+	if (!user_id || !user_id[0]) return;
+	char body[96];
+	snprintf(body, sizeof(body), "{\"recipient_id\":\"%.31s\"}", user_id);
+	long code = 0;
+	size_t rlen = 0;
+	char *resp = api_request("POST", "/users/@me/channels", "POST:/users/@me/channels", body, true, &code, &rlen);
+	if (!resp) return;
+	const char *p = jscan_ws(resp, resp + rlen), *end = resp + rlen;
+	if (p < end && *p == '{') {
+		struct jscan_val ch = { p, (size_t)(end - p), 'o' };
+		ingest_channel_slice(&ch, "");
+		(void)display_name;
+		async_snap_notify_lists_dirty();
+		store_wake_ui();
+	}
+	free(resp);
 }

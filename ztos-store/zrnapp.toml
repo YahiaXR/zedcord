@@ -1,0 +1,18 @@
+[app]
+id = "io.github.yahiaxr.zedcord"
+name = "ZEDCORD"
+version = "1.0.0"
+summary = "TODO: USER_DESCRIPTION"
+description = "TODO: USER_DESCRIPTION"
+author = "YahiaXR"
+licence = "GPL-2.0-or-later"
+homepage = "https://github.com/YahiaXR/zedcord"
+icon = "icon.svg"
+min_ztos = "0.2.1"
+categories = ["Network", "InstantMessaging"]
+permissions = ["network", "audio", "notifications", "files.pictures", "files.documents", "files.downloads"]
+
+[build]
+sdk = 2
+target = "zedcord"
+lang = "c"

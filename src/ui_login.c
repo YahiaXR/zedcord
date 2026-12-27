@@ -27,7 +27,7 @@ void ui_login_render(void) {
 	double h = zmc.height > 0 ? (double)zmc.height : 800.0;
 	int scale = zmc.scale > 0 ? zmc.scale : 1;
 
-	gpu_text_draw_str("ZTDISCORD", ZTD_FONT_SEMIBOLD, 11.0, ZMC_MARGIN, 18.0, w - 80.0, true, fg, 1.0f);
+	gpu_text_draw_str(ZEDCORD_APP_NAME, ZTD_FONT_SEMIBOLD, 11.0, ZMC_MARGIN, 18.0, w - 80.0, true, fg, 1.0f);
 	gpu_text_draw_str("sign in", ZTD_FONT_LIGHT, 38.0, ZMC_MARGIN, 34.0, w - 80.0, true, fg, 1.0f);
 	draw_app_glyph(w - ZMC_MARGIN - 24.0, 20.0, 22.0, acc, bg);
 
